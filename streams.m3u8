@@ -1,25 +1,26 @@
 #EXTM3U
 #EXTINF:-1 tvg-id="sharptone_records_tv" group-title="Rock",SharpTone Records TV
-https://raw.githubusercontent.com/crux1974/Rock/main/channels/sharptone_records_tv.m3u8?t=1796228314
+https://raw.githubusercontent.com/crux1974/Rock/main/channels/sharptone_records_tv.m3u8?t=1796231939
 #EXTINF:-1 tvg-id="frontiers_music_srl_tv" group-title="Rock",Frontiers Music srl TV
-https://raw.githubusercontent.com/crux1974/Rock/main/channels/frontiers_music_srl_tv.m3u8?t=1796228318
+https://raw.githubusercontent.com/crux1974/Rock/main/channels/frontiers_music_srl_tv.m3u8?t=1796231943
 #EXTINF:-1 tvg-id="thriller_records_tv" group-title="Rock",Thriller Records TV
-https://raw.githubusercontent.com/crux1974/Rock/main/channels/thriller_records_tv.m3u8?t=1796228323
+https://raw.githubusercontent.com/crux1974/Rock/main/channels/thriller_records_tv.m3u8?t=1796231947
 #EXTINF:-1 tvg-id="hate5six_tv" group-title="Rock",hate5six TV
-https://raw.githubusercontent.com/crux1974/Rock/main/channels/hate5six_tv.m3u8?t=1796228327
+https://raw.githubusercontent.com/crux1974/Rock/main/channels/hate5six_tv.m3u8?t=1796231950
 #EXTINF:-1 tvg-id="kiss_tv" group-title="Rock",KISS TV
-https://raw.githubusercontent.com/crux1974/Rock/main/channels/kiss_tv.m3u8?t=1796228331
-# Scorpions TV: недоступний (ERROR: [youtube] a7vGyQ8qxrc: Sign in to confirm you’re not a bot. This helps protect our community. Use --cookies-from-)
+https://raw.githubusercontent.com/crux1974/Rock/main/channels/kiss_tv.m3u8?t=1796231954
+#EXTINF:-1 tvg-id="scorpions_tv" group-title="Rock",Scorpions TV
+https://raw.githubusercontent.com/crux1974/Rock/main/channels/scorpions_tv.m3u8?t=1796231957
 #EXTINF:-1 tvg-id="nuclear_blast_records_tv" group-title="Rock",Nuclear Blast Records TV
-https://raw.githubusercontent.com/crux1974/Rock/main/channels/nuclear_blast_records_tv.m3u8?t=1796228361
+https://raw.githubusercontent.com/crux1974/Rock/main/channels/nuclear_blast_records_tv.m3u8?t=1796231961
 #EXTINF:-1 tvg-id="nuclear_blast_thrash_speed_metal_tv" group-title="Rock",Nuclear Blast Thrash/Speed Metal TV
-https://raw.githubusercontent.com/crux1974/Rock/main/channels/nuclear_blast_thrash_speed_metal_tv.m3u8?t=1796228365
+https://raw.githubusercontent.com/crux1974/Rock/main/channels/nuclear_blast_thrash_speed_metal_tv.m3u8?t=1796231964
 #EXTINF:-1 tvg-id="nuclear_blast_power_heavy_symphonic_metal_tv" group-title="Rock",Nuclear Blast Power/Heavy/Symphonic Metal TV
-https://raw.githubusercontent.com/crux1974/Rock/main/channels/nuclear_blast_power_heavy_symphonic_metal_tv.m3u8?t=1796228369
+https://raw.githubusercontent.com/crux1974/Rock/main/channels/nuclear_blast_power_heavy_symphonic_metal_tv.m3u8?t=1796231968
 #EXTINF:-1 tvg-id="the_metal_station" group-title="Rock",The Metal Station
-https://raw.githubusercontent.com/crux1974/Rock/main/channels/the_metal_station.m3u8?t=1796228373
+https://raw.githubusercontent.com/crux1974/Rock/main/channels/the_metal_station.m3u8?t=1796231971
 #EXTINF:-1 tvg-id="the_80s_rock" group-title="Rock",The 80s Rock
-https://raw.githubusercontent.com/crux1974/Rock/main/channels/the_80s_rock.m3u8?t=1796228377
+https://raw.githubusercontent.com/crux1974/Rock/main/channels/the_80s_rock.m3u8?t=1796231975
 #EXTINF:-1 tvg-id="gunz_n_roses_tv" group-title="Rock",Gunz N' Roses TV
-https://raw.githubusercontent.com/crux1974/Rock/main/channels/gunz_n_roses_tv.m3u8?t=1796228381
-# Оновлено: 2026-12-02 16:19 UTC, в ефірі 11/12
+https://raw.githubusercontent.com/crux1974/Rock/main/channels/gunz_n_roses_tv.m3u8?t=1796231978
+# Оновлено: 2026-12-02 17:19 UTC, в ефірі 12/12
