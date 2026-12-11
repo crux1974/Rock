@@ -43,8 +43,6 @@ jobs:
         run: pip install -U -r requirements-actions.txt
 
       - name: PO-token provider (знижує блокування «not a bot»)
-        # Вимкнено для експерименту: посилання з PO-токеном, схоже, суворіше прив'язані до IP
-        if: ${{ vars.USE_POT == '1' }}
         continue-on-error: true
         run: |
           docker run -d --name bgutil -p 4416:4416 --init brainicism/bgutil-ytdlp-pot-provider
