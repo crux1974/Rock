@@ -348,8 +348,12 @@ class Handler(BaseHTTPRequestHandler):
             resp.close()
             return self._send(resp.status_code if 400 <= resp.status_code < 600 else 502, "upstream error\n")
         ctype = resp.headers.get("Content-Type", "")
-        if "mpegurl" in ctype.lower() or url.split("?")[0].endswith(".m3u8") or "/playlist/" in url:
-            text = resp.text
+        it = resp.iter_content(65536)
+        first = next(it, b"")
+        # Плейлист чи відео — визначаємо за вмістом (у посиланнях на відрізки YouTube теж є «playlist/index.m3u8»)
+        if "mpegurl" in ctype.lower() or first.lstrip().startswith(b"#EXTM3U"):
+            text = (first + b"".join(it)).decode("utf-8", "replace")
+            resp.close()
             prefix = f"{base}/hls?{ks.lstrip('&')}&u=" if ks else f"{base}/hls?u="
             return self._send(200, rewrite(text, resp.url, prefix), "application/vnd.apple.mpegurl")
         # відрізок відео — пересилаємо потоком, не тримаючи в пам'яті
@@ -365,7 +369,8 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             if self.command == "HEAD":
                 return
-            for chunk in resp.iter_content(65536):
+            import itertools
+            for chunk in itertools.chain([first], it):
                 if not chunk:
                     continue
                 if length:
