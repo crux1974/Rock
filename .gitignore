@@ -4,3 +4,8 @@ cookies.txt
 __pycache__/
 *.pyc
 .venv/
+
+# готовий плейлист не зберігається в репозиторії — він у воркері Cloudflare
+rock_bundle.json
+streams.m3u8
+channels/

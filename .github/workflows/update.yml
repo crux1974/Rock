@@ -13,7 +13,8 @@ on:
       - '.github/workflows/update.yml'
 
 permissions:
-  contents: write
+  contents: read
+  id-token: write   # підпис GitHub, яким воркер перевіряє, що плейлист надіслав саме цей репозиторій
 
 concurrency:
   group: update-playlist
@@ -100,18 +101,10 @@ jobs:
           done
           exit 1
 
-      - name: Commit and push
-        if: always()
+      - name: Send playlist to the worker (прихований, лише з ключем)
         run: |
-          rm -f cookies.txt
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add streams.m3u8 channels/ 2>/dev/null || git add streams.m3u8
-          if git diff --cached --quiet; then
-            echo "Змін немає"
-            exit 0
-          fi
-          git commit -m "Auto-update streams.m3u8 [$(date -u +'%Y-%m-%d %H:%M UTC')]"
-          git pull --rebase --autostash
-          git push
- 
+          [ -s rock_bundle.json ] || { echo "Нового плейлиста немає"; exit 0; }
+          TOKEN=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=best-worker" | python -c 'import json,sys; print(json.load(sys.stdin)["value"])')
+          curl -fsS -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+            --data-binary @rock_bundle.json https://best.vital-shevchuk.workers.dev/rock/upload

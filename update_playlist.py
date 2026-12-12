@@ -1,7 +1,10 @@
 """Генерує streams.m3u8 з channels.txt. Запускається з GitHub Actions (.github/workflows/update.yml).
 
-Коміт і push робить сам workflow — скрипт лише пише файл.
+Скрипт пише rock_bundle.json (плейлист + файли каналів); workflow надсилає його у воркер Cloudflare,
+який віддає плейлист лише з ключем: https://best.vital-shevchuk.workers.dev/rock.m3u8?key=…
+У репозиторій плейлист більше не комітиться.
 """
+import json
 import os
 import sys
 import time
@@ -9,13 +12,11 @@ from datetime import datetime, timezone
 
 from yt_resolver import best_quality_manifest, load_channels, resolve
 
-OUTPUT = "streams.m3u8"
-CHANNELS_DIR = "channels"
 # BEST_QUALITY=0 — віддавати повний набір якостей (плеєр обирає сам)
 BEST_QUALITY = os.environ.get("BEST_QUALITY", "1") != "0"
-REPO = os.environ.get("GITHUB_REPOSITORY", "crux1974/Rock")
-BRANCH = os.environ.get("GITHUB_REF_NAME", "main")
-RAW_BASE = f"https://raw.githubusercontent.com/{REPO}/{BRANCH}/{CHANNELS_DIR}"
+BUNDLE = "rock_bundle.json"
+# Адреси каналів у плейлисті; __KEY__ воркер замінює ключем того, хто відкрив плейлист
+PUBLIC_BASE = os.environ.get("PUBLIC_BASE", "https://best.vital-shevchuk.workers.dev/rock/ch")
 
 
 def main():
@@ -25,6 +26,7 @@ def main():
         return 1
 
     lines = ["#EXTM3U"]
+    files = {}
     ok = 0
     for i, ch in enumerate(channels, 1):
         print(f"[{i}/{len(channels)}] {ch['name']} … ", end="", flush=True)
@@ -40,13 +42,10 @@ def main():
         if BEST_QUALITY:
             try:
                 manifest = best_quality_manifest(url)
-                os.makedirs(CHANNELS_DIR, exist_ok=True)
-                with open(os.path.join(CHANNELS_DIR, f"{ch['key']}.m3u8"), "w", encoding="utf-8") as f:
-                    f.write(manifest)
+                files[ch["key"]] = manifest
                 quality = next((l.split("RESOLUTION=")[1].split(",")[0]
                                 for l in manifest.splitlines() if "RESOLUTION=" in l), "?")
-                # Додаємо мітку часу, щоб плеєр і кеш GitHub брали свіжий файл
-                url = f"{RAW_BASE}/{ch['key']}.m3u8?t={int(time.time())}"
+                url = f"{PUBLIC_BASE}/{ch['key']}.m3u8?key=__KEY__"
             except Exception as e:
                 quality = "усі (фільтр не спрацював)"
                 print(f"[фільтр якості: {e}] ", end="")
@@ -65,12 +64,12 @@ def main():
 
     if ok == 0:
         # Не затираємо попередній робочий плейлист порожнім
-        print("Жодного каналу не отримано — streams.m3u8 не змінюю")
+        print("Жодного каналу не отримано — попередній плейлист у воркері лишається")
         return 1
 
-    with open(OUTPUT, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines) + "\n")
-    print(f"Готово: {ok}/{len(channels)} каналів у {OUTPUT}")
+    with open(BUNDLE, "w", encoding="utf-8") as f:
+        json.dump({"playlist": "\n".join(lines) + "\n", "channels": files}, f, ensure_ascii=False)
+    print(f"Готово: {ok}/{len(channels)} каналів у {BUNDLE}")
     return 0
 
 
