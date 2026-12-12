@@ -288,15 +288,21 @@ class Handler(BaseHTTPRequestHandler):
         q = urllib.parse.parse_qs(p.query)
         key = (q.get("key") or [""])[0]
         client = self.client_address[0]
+        loop = ipaddress.ip_address(client).is_loopback
+        # запити через тунель з kaganets приходять з 127.0.0.1 і з позначкою X-Rock-Remote — для них ключ обов'язковий
+        remote = loop and bool(self.headers.get("X-Rock-Remote"))
         fwd = self.headers.get("X-Forwarded-For", "").split(",")[-1].strip()
-        if fwd and ipaddress.ip_address(client).is_loopback:  # довіряємо лише проксі на самому роутері
+        if fwd and loop:  # довіряємо лише проксі на самому роутері
             client = fwd
-        if not is_local(client) and key not in keys():
+        if (remote or not is_local(client)) and key not in keys():
             return self._send(403, "Forbidden\n")
         ks = f"&key={urllib.parse.quote(key)}" if key else ""
         host = self.headers.get("Host", f"192.168.8.1:{PORT}")
-        scheme = self.headers.get("X-Forwarded-Proto", "http")
-        base = f"{scheme}://{host}"
+        scheme = self.headers.get("X-Forwarded-Proto", "http") if loop else "http"
+        prefix = self.headers.get("X-Forwarded-Prefix", "") if loop else ""
+        if not re.fullmatch(r"(/[\w-]+)?", prefix):
+            prefix = ""
+        base = f"{scheme}://{host}{prefix}"
         try:
             if p.path in ("/playlist.m3u8", "/playlist.m3u"):
                 return self.playlist(base, ks)
