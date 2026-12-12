@@ -70,7 +70,7 @@ start_service() {
 SVC
 chmod +x /etc/init.d/rock-vpnroute
 /etc/init.d/rock-vpnroute enable
-/etc/init.d/rock-vpnroute restart
+/etc/init.d/rock-vpnroute stop >/dev/null 2>&1; /etc/init.d/rock-vpnroute start
 sleep 3
 WG=$(ls /sys/class/net 2>/dev/null | grep -E '^wg' | head -1)
 [ -n "$WG" ] && echo "   VPN-інтерфейс: $WG" || echo "   УВАГА: WireGuard (Proton) зараз не підключений — сервер чекатиме на VPN"
@@ -84,7 +84,7 @@ chown -R $RUID:$RUID $DIR/data
 echo "   готово"
 
 say "5/7 Збираю образ (перший раз 3–10 хв)"
-docker build -q -t rock-server $DIR/build >/dev/null || die "не вдалося зібрати образ"
+docker build --network host -q -t rock-server $DIR/build >/dev/null || die "не вдалося зібрати образ"
 echo "   образ rock-server готовий"
 
 say "6/7 Запуск"
