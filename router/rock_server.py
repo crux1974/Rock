@@ -21,6 +21,7 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import requests
 import yt_dlp
 
 PORT = int(os.environ.get("PORT", "10000"))
@@ -34,6 +35,11 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/126.0 Safari/537.36")
 ALLOWED_HOSTS = ("googlevideo.com", "youtube.com", "ytimg.com", "google.com")
 
+# Одна спільна сесія для всіх завантажень (не створюємо важкий YoutubeDL на кожен відрізок —
+# саме це з'їдало пам'ять роутера)
+HTTP = requests.Session()
+HTTP.headers["User-Agent"] = UA
+HTTP.mount("https://", requests.adapters.HTTPAdapter(pool_connections=8, pool_maxsize=16))
 _cache, _fail, _locks = {}, {}, {}
 _guard = threading.Lock()
 _channels = {"t": 0, "list": []}
@@ -78,8 +84,9 @@ def channels():
     if time.time() - _channels["t"] > 600:
         text = None
         try:
-            with yt_dlp.YoutubeDL({"quiet": True}) as ydl:
-                text = ydl.urlopen(CHANNELS_URL).read().decode("utf-8")
+            r = HTTP.get(CHANNELS_URL, timeout=20)
+            r.raise_for_status()
+            text = r.text
             with open(local, "w", encoding="utf-8") as f:
                 f.write(text)
         except Exception as e:  # noqa: BLE001
@@ -290,9 +297,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(404, "unknown channel\n")
         try:
             master = resolve(ch)
-            with yt_dlp.YoutubeDL(_ydl_opts()) as ydl:
-                resp = ydl.urlopen(master)
-                text, real = resp.read().decode("utf-8"), resp.geturl()
+            r = HTTP.get(master, timeout=20)
+            r.raise_for_status()
+            text, real = r.text, r.url
         except Exception as e:  # noqa: BLE001
             return self._send(502, f"Не вдалося отримати трансляцію: {e}\n")
         body = rewrite(best_only(text), real, f"{base}/hls?{ks.lstrip('&')}&u=" if ks else f"{base}/hls?u=")
@@ -306,38 +313,41 @@ class Handler(BaseHTTPRequestHandler):
         if not url.startswith("https://") or not host_ok(url):
             return self._send(400, "not allowed\n")
         try:
-            with yt_dlp.YoutubeDL(_ydl_opts()) as ydl:
-                resp = ydl.urlopen(yt_dlp.networking.Request(url, headers={"User-Agent": UA}))
-        except Exception as e:  # noqa: BLE001
-            code = getattr(getattr(e, "response", None), "status", 502) or 502
-            return self._send(code if 400 <= code < 600 else 502, "upstream error\n")
+            resp = HTTP.get(url, timeout=20, stream=True)
+        except Exception:  # noqa: BLE001
+            return self._send(502, "upstream error\n")
+        if resp.status_code != 200:
+            resp.close()
+            return self._send(resp.status_code if 400 <= resp.status_code < 600 else 502, "upstream error\n")
         ctype = resp.headers.get("Content-Type", "")
         if "mpegurl" in ctype.lower() or url.split("?")[0].endswith(".m3u8") or "/playlist/" in url:
-            text = resp.read().decode("utf-8", "replace")
+            text = resp.text
             prefix = f"{base}/hls?{ks.lstrip('&')}&u=" if ks else f"{base}/hls?u="
-            return self._send(200, rewrite(text, resp.geturl(), prefix), "application/vnd.apple.mpegurl")
-        # відрізок відео — пересилаємо потоком
-        self.send_response(200)
-        self.send_header("Content-Type", ctype or "video/mp2t")
-        length = resp.headers.get("Content-Length")
-        if length:
-            self.send_header("Content-Length", length)
-        else:
-            self.send_header("Transfer-Encoding", "chunked")
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        if self.command == "HEAD":
-            return
-        while True:
-            chunk = resp.read(65536)
-            if not chunk:
-                break
+            return self._send(200, rewrite(text, resp.url, prefix), "application/vnd.apple.mpegurl")
+        # відрізок відео — пересилаємо потоком, не тримаючи в пам'яті
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", ctype or "video/mp2t")
+            length = resp.headers.get("Content-Length")
             if length:
-                self.wfile.write(chunk)
+                self.send_header("Content-Length", length)
             else:
-                self.wfile.write(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n")
-        if not length:
-            self.wfile.write(b"0\r\n\r\n")
+                self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            if self.command == "HEAD":
+                return
+            for chunk in resp.iter_content(65536):
+                if not chunk:
+                    continue
+                if length:
+                    self.wfile.write(chunk)
+                else:
+                    self.wfile.write(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n")
+            if not length:
+                self.wfile.write(b"0\r\n\r\n")
+        finally:
+            resp.close()
 
     def status(self):
         now = time.time()

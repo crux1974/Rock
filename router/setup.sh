@@ -112,11 +112,12 @@ echo "   образ rock-server готовий"
 
 say "6/7 Запуск"
 docker rm -f bgutil rock >/dev/null 2>&1   # перезапуск — з новими маршрутами
+docker container prune -f >/dev/null 2>&1   # залишки невдалих збірок
 # Генератор PO-токенів (зменшує «not a bot» від YouTube) — теж під користувачем rocksrv, тобто через VPN
-docker run -d --name bgutil --restart unless-stopped --network host --user $RUID:$RUID \
+docker run -d --name bgutil --restart always --network host --user $RUID:$RUID \
   --init brainicism/bgutil-ytdlp-pot-provider >/dev/null 2>&1 \
   || echo "   (генератор PO-токенів не запустився — працюю без нього)"
-docker run -d --name rock --restart unless-stopped --network host --user $RUID:$RUID \
+docker run -d --name rock --restart always --memory 400m --network host --user $RUID:$RUID \
   -e PORT=$PORT -v $DIR/data:/data rock-server >/dev/null || die "сервер не запустився"
 # щодня о 5:00 перезапуск — свіжий yt-dlp
 grep -q "docker restart rock" /etc/crontabs/root 2>/dev/null || echo "0 5 * * * docker restart rock >/dev/null 2>&1" >> /etc/crontabs/root
