@@ -79,6 +79,7 @@ say "4/7 Код сервера"
 for f in Dockerfile entrypoint.sh rock_server.py; do
   curl -fsSL "$RAW/$f?$(date +%s)" -o "$DIR/build/$f" || die "не вдалося завантажити $f"
 done
+curl -fsSL "$RAW/check.sh?$(date +%s)" -o /usr/bin/rock-check && chmod +x /usr/bin/rock-check
 [ -s $DIR/data/keys ] || { echo "# ключі для друзів, по одному в рядку" > $DIR/data/keys; cut -c1-8 /proc/sys/kernel/random/uuid >> $DIR/data/keys; }
 chown -R $RUID:$RUID $DIR/data
 echo "   готово"
@@ -110,3 +111,4 @@ echo
 echo "ГОТОВО. Плейлист удома:  http://192.168.8.1:$PORT/playlist.m3u8"
 echo "Стан каналів:           http://192.168.8.1:$PORT/"
 echo "Ключ для друзів:        $(grep -v '^#' $DIR/data/keys | head -1)"
+echo "Перевірка каналів:      rock-check"
