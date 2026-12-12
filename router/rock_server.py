@@ -361,8 +361,11 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, "\n".join(rows) + "\n")
 
     def log_message(self, fmt, *args):
-        if "/hls?" not in (args[0] if args else ""):
-            log(self.client_address[0], fmt % args)
+        line = args[0] if args else ""
+        code = str(args[1]) if len(args) > 1 else ""
+        # відрізки відео не логуємо (їх сотні), крім помилок
+        if "/hls?" not in line or not code.startswith("2"):
+            log(self.client_address[0], (fmt % args)[:160])
 
 
 if __name__ == "__main__":

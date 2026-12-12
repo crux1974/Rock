@@ -153,7 +153,7 @@ if [ "${POT:-0}" = "1" ]; then
     --init brainicism/bgutil-ytdlp-pot-provider >/dev/null 2>&1 \
     || echo "   (генератор PO-токенів не запустився — працюю без нього)"
 fi
-docker run -d --name rock --restart always --memory 400m --network host --user $RUID:$RUID \
+docker run -d --name rock --restart always --memory 768m --network host --user $RUID:$RUID \
   -e PORT=$PORT -v $DIR/data:/data -v $DIR/build/rock_server.py:/app/rock_server.py:ro rock-server >/dev/null || die "сервер не запустився"
 # щодня о 5:00 перезапуск — свіжий yt-dlp
 grep -q "docker restart rock" /etc/crontabs/root 2>/dev/null || echo "0 5 * * * docker restart rock >/dev/null 2>&1" >> /etc/crontabs/root
