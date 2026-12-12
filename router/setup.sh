@@ -18,10 +18,20 @@ die() { echo "ПОМИЛКА: $*"; exit 1; }
 
 say "1/7 Перевірка роутера"
 [ "$(uname -m)" = "aarch64" ] || die "потрібен роутер arm64 (aarch64), а тут $(uname -m)"
-FREE=$(df -m /overlay 2>/dev/null | awk 'NR==2 {print $4}')
-echo "   вільно на /overlay: ${FREE:-?} МБ"
+if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+  # На GL.iNet Docker зберігає образи без стиснення (драйвер vfs) — кожен шар і контейнер
+  # займає повну копію. Тому прибираємо все зайве ще до перевірки місця.
+  echo "   драйвер зберігання Docker: $(docker info --format '{{.Driver}}' 2>/dev/null)"
+  docker rm -f bgutil rock >/dev/null 2>&1
+  docker container prune -f >/dev/null 2>&1
+  docker image rm brainicism/bgutil-ytdlp-pot-provider >/dev/null 2>&1
+  docker image prune -f >/dev/null 2>&1
+  docker builder prune -af >/dev/null 2>&1
+fi
 NEED=900
 command -v docker >/dev/null 2>&1 && docker image inspect rock-server >/dev/null 2>&1 && NEED=150
+FREE=$(df -m /overlay 2>/dev/null | awk 'NR==2 {print $4}')
+echo "   вільно після прибирання: ${FREE:-?} МБ"
 if [ -n "$FREE" ] && [ "$FREE" -lt "$NEED" ]; then
   echo "   Хто займає місце:"
   du -sh /opt/docker /etc/torrserver /etc/rock /overlay/upper/root 2>/dev/null | sed 's/^/     /'
@@ -106,19 +116,32 @@ curl -fsSL "$RAW/check.sh?$(date +%s)" -o /usr/bin/rock-check && chmod +x /usr/b
 chown -R $RUID:$RUID $DIR/data
 echo "   готово"
 
-say "5/7 Збираю образ (перший раз 3–10 хв)"
-docker build --network host -q -t rock-server $DIR/build >/dev/null || die "не вдалося зібрати образ"
-echo "   образ rock-server готовий"
+say "5/7 Образ"
+SUM=$(cat $DIR/build/Dockerfile $DIR/build/entrypoint.sh | md5sum | cut -c1-12)
+# образ, зібраний до появи цієї перевірки, вважаємо актуальним (Dockerfile відтоді не мінявся)
+docker image inspect rock-server >/dev/null 2>&1 && [ ! -f $DIR/image.sum ] && echo "$SUM" > $DIR/image.sum
+if docker image inspect rock-server >/dev/null 2>&1 && [ "$(cat $DIR/image.sum 2>/dev/null)" = "$SUM" ]; then
+  echo "   образ уже є, перезбирати не треба"
+else
+  docker image rm rock-server >/dev/null 2>&1
+  docker build --network host -q -t rock-server $DIR/build >/dev/null || die "не вдалося зібрати образ"
+  echo "$SUM" > $DIR/image.sum
+  docker image prune -f >/dev/null 2>&1
+  docker builder prune -af >/dev/null 2>&1
+  echo "   образ rock-server зібрано"
+fi
 
 say "6/7 Запуск"
-docker rm -f bgutil rock >/dev/null 2>&1   # перезапуск — з новими маршрутами
-docker container prune -f >/dev/null 2>&1   # залишки невдалих збірок
-# Генератор PO-токенів (зменшує «not a bot» від YouTube) — теж під користувачем rocksrv, тобто через VPN
-docker run -d --name bgutil --restart always --network host --user $RUID:$RUID \
-  --init brainicism/bgutil-ytdlp-pot-provider >/dev/null 2>&1 \
-  || echo "   (генератор PO-токенів не запустився — працюю без нього)"
+docker rm -f bgutil rock >/dev/null 2>&1
+# Генератор PO-токенів удома не потрібен (домашню адресу YouTube не блокує), а місця займає багато.
+# Увімкнути: POT=1 перед sh у команді встановлення.
+if [ "${POT:-0}" = "1" ]; then
+  docker run -d --name bgutil --restart always --network host --user $RUID:$RUID \
+    --init brainicism/bgutil-ytdlp-pot-provider >/dev/null 2>&1 \
+    || echo "   (генератор PO-токенів не запустився — працюю без нього)"
+fi
 docker run -d --name rock --restart always --memory 400m --network host --user $RUID:$RUID \
-  -e PORT=$PORT -v $DIR/data:/data rock-server >/dev/null || die "сервер не запустився"
+  -e PORT=$PORT -v $DIR/data:/data -v $DIR/build/rock_server.py:/app/rock_server.py:ro rock-server >/dev/null || die "сервер не запустився"
 # щодня о 5:00 перезапуск — свіжий yt-dlp
 grep -q "docker restart rock" /etc/crontabs/root 2>/dev/null || echo "0 5 * * * docker restart rock >/dev/null 2>&1" >> /etc/crontabs/root
 /etc/init.d/cron restart >/dev/null 2>&1
@@ -135,3 +158,4 @@ echo "ГОТОВО. Плейлист удома:  http://192.168.8.1:$PORT/playl
 echo "Стан каналів:           http://192.168.8.1:$PORT/"
 echo "Ключ для друзів:        $(grep -v '^#' $DIR/data/keys | head -1)"
 echo "Перевірка каналів:      rock-check"
+echo "Вільно на роутері:      $(df -m /overlay | awk 'NR==2 {print $4}') МБ"
