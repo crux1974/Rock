@@ -30,7 +30,7 @@ CHANNELS_URL = os.environ.get(
     "CHANNELS_URL", "https://raw.githubusercontent.com/crux1974/Rock/main/channels.txt")
 KEYS_FILE = os.path.join(DATA, "keys")
 REFRESH_MARGIN = 15 * 60
-FAIL_RETRY = 60
+FAIL_RETRY = 300  # після відмови YouTube не смикаємо його частіше, ніж раз на 5 хв
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/126.0 Safari/537.36")
 ALLOWED_HOSTS = ("googlevideo.com", "youtube.com", "ytimg.com", "google.com")
@@ -124,6 +124,33 @@ def _extract(url, clients=None):
     return master, int(m.group(1)) if m else int(time.time()) + 3600
 
 
+LINKS_FILE = os.path.join(DATA, "links.json")
+
+
+def save_links():
+    """Посилання живуть ~6 год — зберігаємо, щоб після перезапуску не питати YouTube знову."""
+    try:
+        import json
+        with open(LINKS_FILE + ".tmp", "w") as f:
+            json.dump({k: v for k, v in _cache.items() if v[1] > time.time()}, f)
+        os.replace(LINKS_FILE + ".tmp", LINKS_FILE)
+    except Exception as e:  # noqa: BLE001
+        log("не вдалося зберегти посилання:", e)
+
+
+def load_links():
+    try:
+        import json
+        for k, (u, e) in json.load(open(LINKS_FILE)).items():
+            if e > time.time():
+                _cache[k] = (u, e)
+        log(f"завантажено збережених посилань: {len(_cache)}")
+    except FileNotFoundError:
+        pass
+    except Exception as e:  # noqa: BLE001
+        log("не вдалося прочитати збережені посилання:", e)
+
+
 def resolve(ch):
     key = ch["key"]
     with _guard:
@@ -139,11 +166,12 @@ def resolve(ch):
                 return url
             raise RuntimeError(err)
         last = None
-        for clients in (None, ["tv", "web_safari"]):
+        for clients in (None, ["tv", "web_safari"], ["web_embedded", "mweb"]):
             try:
                 url, exp = _extract(ch["url"], clients)
                 _cache[key] = (url, exp)
                 _fail.pop(key, None)
+                save_links()
                 log(f"[{key}] посилання оновлено, діє {int((exp - now) / 60)} хв")
                 return url
             except Exception as e:  # noqa: BLE001
@@ -370,6 +398,7 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     os.makedirs(os.path.join(DATA, "cache"), exist_ok=True)
+    load_links()
     log(f"рок-сервер на :{PORT}, yt-dlp {yt_dlp.version.__version__}")
     ThreadingHTTPServer.daemon_threads = True
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()

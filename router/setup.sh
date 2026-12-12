@@ -24,7 +24,6 @@ if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
   echo "   драйвер зберігання Docker: $(docker info --format '{{.Driver}}' 2>/dev/null)"
   docker rm -f bgutil rock >/dev/null 2>&1
   docker container prune -f >/dev/null 2>&1
-  docker image rm brainicism/bgutil-ytdlp-pot-provider >/dev/null 2>&1
   docker image prune -f >/dev/null 2>&1
   docker builder prune -af >/dev/null 2>&1
 fi
@@ -146,9 +145,9 @@ fi
 
 say "6/7 Запуск"
 docker rm -f bgutil rock >/dev/null 2>&1
-# Генератор PO-токенів удома не потрібен (домашню адресу YouTube не блокує), а місця займає багато.
-# Увімкнути: POT=1 перед sh у команді встановлення.
-if [ "${POT:-0}" = "1" ]; then
+# Генератор PO-токенів: без нього YouTube швидко починає питати «not a bot» навіть з домашньої адреси.
+# Вимкнути: POT=0 перед sh у команді встановлення.
+if [ "${POT:-1}" = "1" ]; then
   docker run -d --name bgutil --restart always --network host --user $RUID:$RUID \
     --init brainicism/bgutil-ytdlp-pot-provider >/dev/null 2>&1 \
     || echo "   (генератор PO-токенів не запустився — працюю без нього)"
