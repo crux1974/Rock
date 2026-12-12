@@ -2,8 +2,7 @@ name: Update IPTV Playlist
 
 on:
   schedule:
-    # Посилання YouTube живуть ~6 год, а GitHub інколи пропускає запуски за розкладом,
-    # тому пробуємо щогодини: навіть якщо кілька запусків пропаде, посилання не встигнуть протухнути.
+    # Посилання YouTube живуть ~6 год; оновлюємо кожні 4 год (основний запуск — з воркера Cloudflare).
     - cron: '17 3-23/4 * * *'   # кожні 4 години
   workflow_dispatch:        # ручний запуск кнопкою на сайті
   push:
@@ -85,7 +84,8 @@ jobs:
         run: |
           # До 3 спроб; перед кожним повтором беремо нову адресу WARP
           for attempt in 1 2 3; do
-            if python update_playlist.py; then exit 0; fi
+            # звичайно ~2-3 хв; якщо YouTube «підвісив» запити — обриваємо через 6 хв і пробуємо з новою адресою
+            if timeout -k 15 360 python update_playlist.py; then exit 0; fi
             [ "$attempt" = 3 ] && break
             command -v warp-cli >/dev/null || continue
             echo "Спроба $attempt не вдалась — нова адреса WARP…"
