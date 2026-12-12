@@ -1,0 +1,362 @@
+"""Рок-сервер для роутера (GL.iNet Flint 2): YouTube Live → M3U8 з ретрансляцією.
+
+Посилання YouTube прив'язані до IP, з якого їх отримали. Тому сервер не лише отримує
+посилання, а й сам качає відео і віддає його плеєру — отримання і відтворення йдуть з
+однієї адреси (Proton на роутері), і грають усі канали, хоч удома, хоч у друзів.
+
+  GET /playlist.m3u8[?key=…]   плейлист (канали з channels.txt репозиторію Rock)
+  GET /live/<канал>.m3u8       найвища якість каналу (посилання переписані на /hls)
+  GET /hls?u=…                 ретрансляція плейлистів і відрізків відео
+  GET /                        стан каналів
+
+Доступ: з домашньої мережі (192.168.x.x, 10.x, 127.x) — без ключа; ззовні — лише з ?key=
+(ключі — у файлі /data/keys, по одному в рядку).
+"""
+import base64
+import ipaddress
+import os
+import re
+import threading
+import time
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import yt_dlp
+
+PORT = int(os.environ.get("PORT", "10000"))
+DATA = os.environ.get("DATA_DIR", "/data")
+CHANNELS_URL = os.environ.get(
+    "CHANNELS_URL", "https://raw.githubusercontent.com/crux1974/Rock/main/channels.txt")
+KEYS_FILE = os.path.join(DATA, "keys")
+REFRESH_MARGIN = 15 * 60
+FAIL_RETRY = 60
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/126.0 Safari/537.36")
+ALLOWED_HOSTS = ("googlevideo.com", "youtube.com", "ytimg.com", "google.com")
+
+_cache, _fail, _locks = {}, {}, {}
+_guard = threading.Lock()
+_channels = {"t": 0, "list": []}
+
+
+def log(*a):
+    print(time.strftime("%Y-%m-%d %H:%M:%S"), *a, flush=True)
+
+
+# ---------- канали ----------
+def slug(text):
+    return re.sub(r"[^a-zA-Z0-9]+", "_", text).strip("_").lower() or "channel"
+
+
+def parse_channels(text):
+    out, seen = [], set()
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = [p.strip() for p in line.split("|")]
+        if len(parts) == 1:
+            url = parts[0]
+            m = re.search(r"@([^/]+)", url)
+            name, group = (m.group(1) if m else url), ""
+        else:
+            name, url = parts[0], parts[1]
+            group = parts[2] if len(parts) > 2 else ""
+        if not re.search(r"(youtube\.com|youtu\.be)/", url):
+            continue
+        key, n = slug(name), 2
+        while key in seen:
+            key, n = f"{slug(name)}_{n}", n + 1
+        seen.add(key)
+        out.append({"key": key, "name": name, "url": url, "group": group})
+    return out
+
+
+def channels():
+    """Канали з репозиторію (оновлюються раз на 10 хв); локальна копія — якщо GitHub недоступний."""
+    local = os.path.join(DATA, "channels.txt")
+    if time.time() - _channels["t"] > 600:
+        text = None
+        try:
+            with yt_dlp.YoutubeDL({"quiet": True}) as ydl:
+                text = ydl.urlopen(CHANNELS_URL).read().decode("utf-8")
+            with open(local, "w", encoding="utf-8") as f:
+                f.write(text)
+        except Exception as e:  # noqa: BLE001
+            log("channels.txt з GitHub недоступний:", e)
+            if os.path.exists(local):
+                text = open(local, encoding="utf-8").read()
+        if text is not None:
+            _channels["list"] = parse_channels(text)
+            _channels["t"] = time.time()
+    return _channels["list"]
+
+
+# ---------- YouTube ----------
+def _ydl_opts(clients=None):
+    o = {"quiet": True, "no_warnings": True, "noplaylist": True, "socket_timeout": 30,
+         "cachedir": os.path.join(DATA, "cache")}
+    cookies = os.path.join(DATA, "cookies.txt")
+    if os.path.isfile(cookies) and os.path.getsize(cookies) > 0:
+        o["cookiefile"] = cookies
+    if clients:
+        o["extractor_args"] = {"youtube": {"player_client": clients}}
+    return o
+
+
+def _extract(url, clients=None):
+    with yt_dlp.YoutubeDL(_ydl_opts(clients)) as ydl:
+        info = ydl.extract_info(url, download=False)
+    if not info.get("is_live"):
+        raise RuntimeError(f"зараз не в ефірі ({info.get('live_status')})")
+    master = info.get("manifest_url") or next(
+        (f["manifest_url"] for f in reversed(info.get("formats") or []) if f.get("manifest_url")), None)
+    if not master:
+        raise RuntimeError("немає HLS-посилання")
+    m = re.search(r"expire[=/](\d+)", master)
+    return master, int(m.group(1)) if m else int(time.time()) + 3600
+
+
+def resolve(ch):
+    key = ch["key"]
+    with _guard:
+        lock = _locks.setdefault(key, threading.Lock())
+    with lock:
+        now = time.time()
+        url, exp = _cache.get(key, (None, 0))
+        if url and exp - now > REFRESH_MARGIN:
+            return url
+        ts, err = _fail.get(key, (0, None))
+        if err and now - ts < FAIL_RETRY:
+            if url and exp > now:
+                return url
+            raise RuntimeError(err)
+        last = None
+        for clients in (None, ["tv", "web_safari"]):
+            try:
+                url, exp = _extract(ch["url"], clients)
+                _cache[key] = (url, exp)
+                _fail.pop(key, None)
+                log(f"[{key}] посилання оновлено, діє {int((exp - now) / 60)} хв")
+                return url
+            except Exception as e:  # noqa: BLE001
+                last = str(e).replace("\n", " ")
+                if "не в ефірі" in last:
+                    break
+        _fail[key] = (now, last)
+        log(f"[{key}] ПОМИЛКА: {last}")
+        raise RuntimeError(last)
+
+
+# ---------- HLS ----------
+_ATTR = re.compile(r'([A-Z0-9-]+)=("[^"]*"|[^,]*)')
+
+
+def attrs(line):
+    return {k: v.strip('"') for k, v in _ATTR.findall(line.split(":", 1)[1])}
+
+
+def enc(u):
+    return base64.urlsafe_b64encode(u.encode()).decode().rstrip("=")
+
+
+def dec(s):
+    return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4)).decode()
+
+
+def host_ok(u):
+    h = (urllib.parse.urlparse(u).hostname or "").lower()
+    return any(h == d or h.endswith("." + d) for d in ALLOWED_HOSTS)
+
+
+def rewrite(text, base, prefix):
+    """Робить усі посилання абсолютними й веде їх через /hls цього сервера."""
+    def wrap(u):
+        return prefix + enc(urllib.parse.urljoin(base, u.strip()))
+    out = []
+    for line in text.splitlines():
+        if not line:
+            out.append(line)
+        elif line.startswith("#"):
+            out.append(re.sub(r'URI="([^"]+)"', lambda m: f'URI="{wrap(m.group(1))}"', line))
+        else:
+            out.append(wrap(line))
+    return "\n".join(out) + "\n"
+
+
+def best_only(text):
+    """Залишає в master-плейлисті тільки найвищу якість і її звук (без субтитрів)."""
+    lines = text.splitlines()
+    header, media, variants = [], [], []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if line.startswith("#EXT-X-STREAM-INF:") and i + 1 < len(lines):
+            variants.append((line, lines[i + 1]))
+            i += 2
+            continue
+        if line.startswith("#EXT-X-MEDIA:"):
+            media.append(line)
+        elif re.match(r"#(EXTM3U|EXT-X-VERSION|EXT-X-INDEPENDENT-SEGMENTS)", line):
+            header.append(line)
+        i += 1
+    if not variants:
+        return text
+
+    def score(v):
+        a = attrs(v[0])
+        h = int(a.get("RESOLUTION", "0x0").split("x")[-1] or 0)
+        return h, float(a.get("FRAME-RATE", 0) or 0), int(a.get("BANDWIDTH", 0) or 0)
+
+    inf, uri = max(variants, key=score)
+    audio = attrs(inf).get("AUDIO")
+    keep = [m for m in media if audio and attrs(m).get("TYPE") == "AUDIO" and attrs(m).get("GROUP-ID") == audio]
+    inf = re.sub(r',SUBTITLES="[^"]*"', "", inf)
+    return "\n".join((header or ["#EXTM3U"]) + keep + [inf, uri]) + "\n"
+
+
+# ---------- доступ ----------
+def keys():
+    try:
+        return {l.strip() for l in open(KEYS_FILE, encoding="utf-8") if l.strip() and not l.startswith("#")}
+    except FileNotFoundError:
+        return set()
+
+
+def is_local(ip):
+    try:
+        a = ipaddress.ip_address(ip)
+        return a.is_private or a.is_loopback
+    except ValueError:
+        return False
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def _send(self, code, body, ctype="text/plain; charset=utf-8"):
+        data = body.encode("utf-8") if isinstance(body, str) else body
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(data)
+
+    def do_HEAD(self):
+        self.do_GET()
+
+    def do_GET(self):
+        p = urllib.parse.urlparse(self.path)
+        q = urllib.parse.parse_qs(p.query)
+        key = (q.get("key") or [""])[0]
+        client = self.client_address[0]
+        fwd = self.headers.get("X-Forwarded-For", "").split(",")[-1].strip()
+        if fwd and ipaddress.ip_address(client).is_loopback:  # довіряємо лише проксі на самому роутері
+            client = fwd
+        if not is_local(client) and key not in keys():
+            return self._send(403, "Forbidden\n")
+        ks = f"&key={urllib.parse.quote(key)}" if key else ""
+        host = self.headers.get("Host", f"192.168.8.1:{PORT}")
+        scheme = self.headers.get("X-Forwarded-Proto", "http")
+        base = f"{scheme}://{host}"
+        try:
+            if p.path in ("/playlist.m3u8", "/playlist.m3u"):
+                return self.playlist(base, ks)
+            m = re.fullmatch(r"/live/([\w-]+)\.m3u8?", p.path)
+            if m:
+                return self.live(m.group(1), base, ks)
+            if p.path == "/hls":
+                return self.hls((q.get("u") or [""])[0], base, ks)
+            if p.path == "/":
+                return self.status()
+            return self._send(404, "not found\n")
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def playlist(self, base, ks):
+        out = ["#EXTM3U"]
+        for ch in channels():
+            grp = f' group-title="{ch["group"]}"' if ch["group"] else ""
+            out.append(f'#EXTINF:-1 tvg-id="{ch["key"]}"{grp},{ch["name"]}')
+            out.append(f"{base}/live/{ch['key']}.m3u8" + (ks.replace("&", "?", 1) if ks else ""))
+        self._send(200, "\n".join(out) + "\n", "application/vnd.apple.mpegurl")
+
+    def live(self, k, base, ks):
+        ch = next((c for c in channels() if c["key"] == k), None)
+        if not ch:
+            return self._send(404, "unknown channel\n")
+        try:
+            master = resolve(ch)
+            with yt_dlp.YoutubeDL(_ydl_opts()) as ydl:
+                resp = ydl.urlopen(master)
+                text, real = resp.read().decode("utf-8"), resp.geturl()
+        except Exception as e:  # noqa: BLE001
+            return self._send(502, f"Не вдалося отримати трансляцію: {e}\n")
+        body = rewrite(best_only(text), real, f"{base}/hls?{ks.lstrip('&')}&u=" if ks else f"{base}/hls?u=")
+        self._send(200, body, "application/vnd.apple.mpegurl")
+
+    def hls(self, token, base, ks):
+        try:
+            url = dec(token)
+        except Exception:  # noqa: BLE001
+            return self._send(400, "bad url\n")
+        if not url.startswith("https://") or not host_ok(url):
+            return self._send(400, "not allowed\n")
+        try:
+            with yt_dlp.YoutubeDL(_ydl_opts()) as ydl:
+                resp = ydl.urlopen(yt_dlp.networking.Request(url, headers={"User-Agent": UA}))
+        except Exception as e:  # noqa: BLE001
+            code = getattr(getattr(e, "response", None), "status", 502) or 502
+            return self._send(code if 400 <= code < 600 else 502, "upstream error\n")
+        ctype = resp.headers.get("Content-Type", "")
+        if "mpegurl" in ctype.lower() or url.split("?")[0].endswith(".m3u8") or "/playlist/" in url:
+            text = resp.read().decode("utf-8", "replace")
+            prefix = f"{base}/hls?{ks.lstrip('&')}&u=" if ks else f"{base}/hls?u="
+            return self._send(200, rewrite(text, resp.geturl(), prefix), "application/vnd.apple.mpegurl")
+        # відрізок відео — пересилаємо потоком
+        self.send_response(200)
+        self.send_header("Content-Type", ctype or "video/mp2t")
+        length = resp.headers.get("Content-Length")
+        if length:
+            self.send_header("Content-Length", length)
+        else:
+            self.send_header("Transfer-Encoding", "chunked")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        if self.command == "HEAD":
+            return
+        while True:
+            chunk = resp.read(65536)
+            if not chunk:
+                break
+            if length:
+                self.wfile.write(chunk)
+            else:
+                self.wfile.write(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n")
+        if not length:
+            self.wfile.write(b"0\r\n\r\n")
+
+    def status(self):
+        now = time.time()
+        rows = [f"Рок-сервер працює. yt-dlp {yt_dlp.version.__version__}", ""]
+        for ch in channels():
+            url, exp = _cache.get(ch["key"], (None, 0))
+            _, err = _fail.get(ch["key"], (0, None))
+            st = (f"OK, посилання діє ще {int((exp - now) / 60)} хв" if url and exp > now
+                  else f"ПОМИЛКА: {err}" if err else "ще не відкривався")
+            rows.append(f"{ch['name'][:44]:<44} {st}")
+        self._send(200, "\n".join(rows) + "\n")
+
+    def log_message(self, fmt, *args):
+        if "/hls?" not in (args[0] if args else ""):
+            log(self.client_address[0], fmt % args)
+
+
+if __name__ == "__main__":
+    os.makedirs(os.path.join(DATA, "cache"), exist_ok=True)
+    log(f"рок-сервер на :{PORT}, yt-dlp {yt_dlp.version.__version__}")
+    ThreadingHTTPServer.daemon_threads = True
+    ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()

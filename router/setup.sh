@@ -1,0 +1,112 @@
+#!/bin/sh
+# Рок-сервер на GL.iNet Flint 2 (GL-MT6000). Увесь його трафік — ТІЛЬКИ через WireGuard (Proton):
+# якщо VPN впав — сервер не йде напряму, а чекає. Плейлист удома: http://192.168.8.1:10000/playlist.m3u8
+#
+# Запуск на роутері (ssh root@192.168.8.1):
+#   curl -fsSL https://raw.githubusercontent.com/crux1974/Rock/main/router/setup.sh | sh
+# Повторний запуск безпечний: оновлює код і перезапускає сервер.
+
+PORT=10000
+RUID=7778          # окремий користувач для рок-сервера (TorrServer має 7777)
+TABLE=78           # окрема таблиця маршрутів (TorrServer має 77)
+DIR=/etc/rock
+RAW=https://raw.githubusercontent.com/crux1974/Rock/main/router
+say() { echo; echo "== $*"; }
+die() { echo "ПОМИЛКА: $*"; exit 1; }
+
+say "1/7 Перевірка роутера"
+[ "$(uname -m)" = "aarch64" ] || die "потрібен роутер arm64 (aarch64), а тут $(uname -m)"
+FREE=$(df -m /overlay 2>/dev/null | awk 'NR==2 {print $4}')
+echo "   вільно на /overlay: ${FREE:-?} МБ"
+[ -n "$FREE" ] && [ "$FREE" -lt 900 ] && die "замало місця (треба ~900 МБ)"
+
+say "2/7 Docker"
+if ! command -v dockerd >/dev/null 2>&1; then
+  opkg update >/dev/null 2>&1
+  opkg install dockerd docker 2>&1 | tail -3
+fi
+command -v dockerd >/dev/null 2>&1 || die "не вдалося встановити Docker (opkg install dockerd docker)"
+/etc/init.d/dockerd enable >/dev/null 2>&1
+/etc/init.d/dockerd start >/dev/null 2>&1
+for i in $(seq 1 30); do docker info >/dev/null 2>&1 && break; sleep 2; done
+docker info >/dev/null 2>&1 || die "Docker не запустився"
+echo "   $(docker --version)"
+
+say "3/7 Окремий користувач і маршрути лише через VPN"
+grep -q "^rocksrv:" /etc/passwd || echo "rocksrv:x:$RUID:$RUID:rock:$DIR:/bin/false" >> /etc/passwd
+grep -q "^rocksrv:" /etc/group  || echo "rocksrv:x:$RUID:" >> /etc/group
+if ! ip rule help 2>&1 | grep -q uidrange; then
+  opkg update >/dev/null 2>&1; opkg install ip-full 2>&1 | tail -1
+fi
+ip rule help 2>&1 | grep -q uidrange || die "ip не підтримує uidrange (opkg install ip-full)"
+mkdir -p $DIR/data $DIR/build
+cat > $DIR/vpnroute.sh <<VPN
+#!/bin/sh
+while true; do
+  WG=\$(ls /sys/class/net 2>/dev/null | grep -E '^wg' | head -1)
+  ip rule show | grep -q "uidrange $RUID-$RUID lookup main suppress_prefixlength 0" || ip rule add uidrange $RUID-$RUID lookup main suppress_prefixlength 0 priority 110
+  ip rule show | grep -q "uidrange $RUID-$RUID lookup $TABLE" || ip rule add uidrange $RUID-$RUID lookup $TABLE priority 111
+  ip rule show | grep -q "uidrange $RUID-$RUID prohibit" || ip rule add uidrange $RUID-$RUID prohibit priority 112
+  ip -6 rule show | grep -q "uidrange $RUID-$RUID prohibit" || ip -6 rule add uidrange $RUID-$RUID prohibit priority 110
+  if [ -n "\$WG" ] && [ "\$(cat /sys/class/net/\$WG/operstate 2>/dev/null)" != "down" ]; then
+    ip route show table $TABLE | grep -q "dev \$WG" || { ip route flush table $TABLE; ip route add default dev \$WG table $TABLE; }
+  else
+    ip route flush table $TABLE 2>/dev/null
+  fi
+  sleep 15
+done
+VPN
+chmod +x $DIR/vpnroute.sh
+cat > /etc/init.d/rock-vpnroute <<SVC
+#!/bin/sh /etc/rc.common
+START=98
+USE_PROCD=1
+start_service() {
+  procd_open_instance
+  procd_set_param command $DIR/vpnroute.sh
+  procd_set_param respawn
+  procd_close_instance
+}
+SVC
+chmod +x /etc/init.d/rock-vpnroute
+/etc/init.d/rock-vpnroute enable
+/etc/init.d/rock-vpnroute restart
+sleep 3
+WG=$(ls /sys/class/net 2>/dev/null | grep -E '^wg' | head -1)
+[ -n "$WG" ] && echo "   VPN-інтерфейс: $WG" || echo "   УВАГА: WireGuard (Proton) зараз не підключений — сервер чекатиме на VPN"
+
+say "4/7 Код сервера"
+for f in Dockerfile entrypoint.sh rock_server.py; do
+  curl -fsSL "$RAW/$f?$(date +%s)" -o "$DIR/build/$f" || die "не вдалося завантажити $f"
+done
+[ -s $DIR/data/keys ] || { echo "# ключі для друзів, по одному в рядку" > $DIR/data/keys; cut -c1-8 /proc/sys/kernel/random/uuid >> $DIR/data/keys; }
+chown -R $RUID:$RUID $DIR/data
+echo "   готово"
+
+say "5/7 Збираю образ (перший раз 3–10 хв)"
+docker build -q -t rock-server $DIR/build >/dev/null || die "не вдалося зібрати образ"
+echo "   образ rock-server готовий"
+
+say "6/7 Запуск"
+docker rm -f bgutil rock >/dev/null 2>&1
+# Генератор PO-токенів (зменшує «not a bot» від YouTube) — теж під користувачем rocksrv, тобто через VPN
+docker run -d --name bgutil --restart unless-stopped --network host --user $RUID:$RUID \
+  --init brainicism/bgutil-ytdlp-pot-provider >/dev/null 2>&1 \
+  || echo "   (генератор PO-токенів не запустився — працюю без нього)"
+docker run -d --name rock --restart unless-stopped --network host --user $RUID:$RUID \
+  -e PORT=$PORT -v $DIR/data:/data rock-server >/dev/null || die "сервер не запустився"
+# щодня о 5:00 перезапуск — свіжий yt-dlp
+grep -q "docker restart rock" /etc/crontabs/root 2>/dev/null || echo "0 5 * * * docker restart rock >/dev/null 2>&1" >> /etc/crontabs/root
+/etc/init.d/cron restart >/dev/null 2>&1
+
+say "7/7 Перевірка"
+for i in $(seq 1 40); do curl -fs -m 5 "http://127.0.0.1:$PORT/" >/dev/null 2>&1 && break; sleep 3; done
+if curl -fs -m 5 "http://127.0.0.1:$PORT/" >/dev/null 2>&1; then
+  echo "   сервер відповідає ✔"
+else
+  echo "   сервер ще не відповідає. Журнал:"; docker logs --tail 20 rock 2>&1 | sed 's/^/   /'
+fi
+echo
+echo "ГОТОВО. Плейлист удома:  http://192.168.8.1:$PORT/playlist.m3u8"
+echo "Стан каналів:           http://192.168.8.1:$PORT/"
+echo "Ключ для друзів:        $(grep -v '^#' $DIR/data/keys | head -1)"
