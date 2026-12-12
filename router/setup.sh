@@ -1,6 +1,7 @@
 #!/bin/sh
-# Рок-сервер на GL.iNet Flint 2 (GL-MT6000). Увесь його трафік — ТІЛЬКИ через WireGuard (Proton):
-# якщо VPN впав — сервер не йде напряму, а чекає. Плейлист удома: http://192.168.8.1:10000/playlist.m3u8
+# Рок-сервер на GL.iNet Flint 2 (GL-MT6000). Плейлист удома: http://192.168.8.1:10000/playlist.m3u8
+# За замовчуванням ходить у YouTube НАПРЯМУ (домашній інтернет): адреси Proton YouTube блокує («not a bot»).
+# Через Proton (як TorrServer):  curl -fsSL …/router/setup.sh | VIA_VPN=1 sh
 #
 # Запуск на роутері (ssh root@192.168.8.1):
 #   curl -fsSL https://raw.githubusercontent.com/crux1974/Rock/main/router/setup.sh | sh
@@ -9,6 +10,7 @@
 PORT=10000
 RUID=7778          # окремий користувач для рок-сервера (TorrServer має 7777)
 TABLE=78           # окрема таблиця маршрутів (TorrServer має 77)
+VIA_VPN=${VIA_VPN:-0}
 DIR=/etc/rock
 RAW=https://raw.githubusercontent.com/crux1974/Rock/main/router
 say() { echo; echo "== $*"; }
@@ -32,15 +34,26 @@ for i in $(seq 1 30); do docker info >/dev/null 2>&1 && break; sleep 2; done
 docker info >/dev/null 2>&1 || die "Docker не запустився"
 echo "   $(docker --version)"
 
-say "3/7 Окремий користувач і маршрути лише через VPN"
+say "3/7 Окремий користувач і маршрути"
 grep -q "^rocksrv:" /etc/passwd || echo "rocksrv:x:$RUID:$RUID:rock:$DIR:/bin/false" >> /etc/passwd
 grep -q "^rocksrv:" /etc/group  || echo "rocksrv:x:$RUID:" >> /etc/group
-if ! ip rule help 2>&1 | grep -q uidrange; then
-  opkg update >/dev/null 2>&1; opkg install ip-full 2>&1 | tail -1
-fi
-ip rule help 2>&1 | grep -q uidrange || die "ip не підтримує uidrange (opkg install ip-full)"
 mkdir -p $DIR/data $DIR/build
-cat > $DIR/vpnroute.sh <<VPN
+if [ "$VIA_VPN" != "1" ]; then
+  # напряму: прибираємо правила «лише через VPN», якщо були
+  /etc/init.d/rock-vpnroute stop >/dev/null 2>&1; /etc/init.d/rock-vpnroute disable >/dev/null 2>&1
+  rm -f /etc/init.d/rock-vpnroute
+  for P in 110 111 112; do
+    while ip rule del priority $P 2>/dev/null; do :; done
+    while ip -6 rule del priority $P 2>/dev/null; do :; done
+  done
+  ip route flush table $TABLE 2>/dev/null
+  echo "   режим: НАПРЯМУ через домашній інтернет"
+else
+  if ! ip rule help 2>&1 | grep -q uidrange; then
+    opkg update >/dev/null 2>&1; opkg install ip-full 2>&1 | tail -1
+  fi
+  ip rule help 2>&1 | grep -q uidrange || die "ip не підтримує uidrange (opkg install ip-full)"
+  cat > $DIR/vpnroute.sh <<VPN
 #!/bin/sh
 while true; do
   WG=\$(ls /sys/class/net 2>/dev/null | grep -E '^wg' | head -1)
@@ -56,8 +69,8 @@ while true; do
   sleep 15
 done
 VPN
-chmod +x $DIR/vpnroute.sh
-cat > /etc/init.d/rock-vpnroute <<SVC
+  chmod +x $DIR/vpnroute.sh
+  cat > /etc/init.d/rock-vpnroute <<SVC
 #!/bin/sh /etc/rc.common
 START=98
 USE_PROCD=1
@@ -68,12 +81,14 @@ start_service() {
   procd_close_instance
 }
 SVC
-chmod +x /etc/init.d/rock-vpnroute
-/etc/init.d/rock-vpnroute enable
-/etc/init.d/rock-vpnroute stop >/dev/null 2>&1; /etc/init.d/rock-vpnroute start
-sleep 3
-WG=$(ls /sys/class/net 2>/dev/null | grep -E '^wg' | head -1)
-[ -n "$WG" ] && echo "   VPN-інтерфейс: $WG" || echo "   УВАГА: WireGuard (Proton) зараз не підключений — сервер чекатиме на VPN"
+  chmod +x /etc/init.d/rock-vpnroute
+  /etc/init.d/rock-vpnroute enable
+  /etc/init.d/rock-vpnroute stop >/dev/null 2>&1; /etc/init.d/rock-vpnroute start
+  sleep 3
+  WG=$(ls /sys/class/net 2>/dev/null | grep -E '^wg' | head -1)
+  [ -n "$WG" ] && echo "   VPN-інтерфейс: $WG" || echo "   УВАГА: WireGuard (Proton) зараз не підключений — сервер чекатиме на VPN"
+  echo "   режим: лише через VPN"
+fi
 
 say "4/7 Код сервера"
 for f in Dockerfile entrypoint.sh rock_server.py; do
@@ -89,7 +104,7 @@ docker build --network host -q -t rock-server $DIR/build >/dev/null || die "не
 echo "   образ rock-server готовий"
 
 say "6/7 Запуск"
-docker rm -f bgutil rock >/dev/null 2>&1
+docker rm -f bgutil rock >/dev/null 2>&1   # перезапуск — з новими маршрутами
 # Генератор PO-токенів (зменшує «not a bot» від YouTube) — теж під користувачем rocksrv, тобто через VPN
 docker run -d --name bgutil --restart unless-stopped --network host --user $RUID:$RUID \
   --init brainicism/bgutil-ytdlp-pot-provider >/dev/null 2>&1 \
