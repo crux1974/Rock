@@ -55,16 +55,27 @@ say "3/7 Окремий користувач і маршрути"
 grep -q "^rocksrv:" /etc/passwd || echo "rocksrv:x:$RUID:$RUID:rock:$DIR:/bin/false" >> /etc/passwd
 grep -q "^rocksrv:" /etc/group  || echo "rocksrv:x:$RUID:" >> /etc/group
 mkdir -p $DIR/data $DIR/build
+/etc/init.d/rock-vpnroute stop >/dev/null 2>&1   # старий сторож маршрутів, якщо був
 if [ "$VIA_VPN" != "1" ]; then
-  # напряму: прибираємо правила «лише через VPN», якщо були
-  /etc/init.d/rock-vpnroute stop >/dev/null 2>&1; /etc/init.d/rock-vpnroute disable >/dev/null 2>&1
-  rm -f /etc/init.d/rock-vpnroute
+  # Напряму: увесь трафік сервера — за основною таблицею маршрутів (домашній інтернет + локальна мережа).
+  # Без цього GL.iNet відправляє відповіді телефону/ТВ у тунель VPN, і плеєр «вічно вантажить».
   for P in 110 111 112; do
     while ip rule del priority $P 2>/dev/null; do :; done
     while ip -6 rule del priority $P 2>/dev/null; do :; done
   done
+  ip rule help 2>&1 | grep -q uidrange || { opkg update >/dev/null 2>&1; opkg install ip-full 2>&1 | tail -1; }
+  ip rule help 2>&1 | grep -q uidrange || die "ip не підтримує uidrange (opkg install ip-full)"
+  cat > $DIR/vpnroute.sh <<VPN
+#!/bin/sh
+while true; do
+  ip rule show | grep -q "uidrange $RUID-$RUID lookup main" || ip rule add uidrange $RUID-$RUID lookup main priority 110
+  ip -6 rule show | grep -q "uidrange $RUID-$RUID lookup main" || ip -6 rule add uidrange $RUID-$RUID lookup main priority 110
+  sleep 20
+done
+VPN
+  chmod +x $DIR/vpnroute.sh
   ip route flush table $TABLE 2>/dev/null
-  echo "   режим: НАПРЯМУ через домашній інтернет"
+  ROUTE_MODE="НАПРЯМУ через домашній інтернет"
 else
   if ! ip rule help 2>&1 | grep -q uidrange; then
     opkg update >/dev/null 2>&1; opkg install ip-full 2>&1 | tail -1
@@ -87,25 +98,27 @@ while true; do
 done
 VPN
   chmod +x $DIR/vpnroute.sh
-  cat > /etc/init.d/rock-vpnroute <<SVC
+  WG=$(ls /sys/class/net 2>/dev/null | grep -E '^wg' | head -1)
+  [ -n "$WG" ] && echo "   VPN-інтерфейс: $WG" || echo "   УВАГА: WireGuard (Proton) зараз не підключений — сервер чекатиме на VPN"
+  ROUTE_MODE="лише через VPN"
+fi
+cat > /etc/init.d/rock-vpnroute <<SVC
 #!/bin/sh /etc/rc.common
 START=98
 USE_PROCD=1
 start_service() {
-  procd_open_instance
-  procd_set_param command $DIR/vpnroute.sh
-  procd_set_param respawn
-  procd_close_instance
+procd_open_instance
+procd_set_param command $DIR/vpnroute.sh
+procd_set_param respawn
+procd_close_instance
 }
 SVC
-  chmod +x /etc/init.d/rock-vpnroute
-  /etc/init.d/rock-vpnroute enable
-  /etc/init.d/rock-vpnroute stop >/dev/null 2>&1; /etc/init.d/rock-vpnroute start
-  sleep 3
-  WG=$(ls /sys/class/net 2>/dev/null | grep -E '^wg' | head -1)
-  [ -n "$WG" ] && echo "   VPN-інтерфейс: $WG" || echo "   УВАГА: WireGuard (Proton) зараз не підключений — сервер чекатиме на VPN"
-  echo "   режим: лише через VPN"
-fi
+chmod +x /etc/init.d/rock-vpnroute
+/etc/init.d/rock-vpnroute enable
+/etc/init.d/rock-vpnroute stop >/dev/null 2>&1; /etc/init.d/rock-vpnroute start
+sleep 3
+WG=$(ls /sys/class/net 2>/dev/null | grep -E '^wg' | head -1)
+echo "   режим: $ROUTE_MODE"
 
 say "4/7 Код сервера"
 for f in Dockerfile entrypoint.sh rock_server.py; do
