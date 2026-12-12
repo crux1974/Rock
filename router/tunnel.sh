@@ -47,7 +47,7 @@ start_service() {
 INIT
 chmod +x /etc/init.d/rock-tunnel
 /etc/init.d/rock-tunnel enable
-/etc/init.d/rock-tunnel restart
+/etc/init.d/rock-tunnel stop 2>/dev/null; /etc/init.d/rock-tunnel start
 
 # сторож: якщо сервер не бачить тунелю (502) — перезапуск
 cat > $D/watch.sh <<W
