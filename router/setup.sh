@@ -20,7 +20,14 @@ say "1/7 Перевірка роутера"
 [ "$(uname -m)" = "aarch64" ] || die "потрібен роутер arm64 (aarch64), а тут $(uname -m)"
 FREE=$(df -m /overlay 2>/dev/null | awk 'NR==2 {print $4}')
 echo "   вільно на /overlay: ${FREE:-?} МБ"
-[ -n "$FREE" ] && [ "$FREE" -lt 900 ] && die "замало місця (треба ~900 МБ)"
+NEED=900
+command -v docker >/dev/null 2>&1 && docker image inspect rock-server >/dev/null 2>&1 && NEED=150
+if [ -n "$FREE" ] && [ "$FREE" -lt "$NEED" ]; then
+  echo "   Хто займає місце:"
+  du -sh /opt/docker /etc/torrserver /etc/rock /overlay/upper/root 2>/dev/null | sed 's/^/     /'
+  docker system df 2>/dev/null | sed 's/^/     /'
+  die "замало місця (треба ~$NEED МБ)"
+fi
 
 say "2/7 Docker"
 if ! command -v dockerd >/dev/null 2>&1; then
