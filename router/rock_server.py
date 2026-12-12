@@ -287,6 +287,12 @@ class Handler(BaseHTTPRequestHandler):
         p = urllib.parse.urlparse(self.path)
         q = urllib.parse.parse_qs(p.query)
         key = (q.get("key") or [""])[0]
+        path = p.path
+        # Ключ можна вказати і в самій адресі: /<ключ>/playlist.m3u — для сайтів, що не люблять «?key=»
+        pk = ""
+        m = re.fullmatch(r"/([0-9a-f]{6,32})(/.*)", path)
+        if m and m.group(1) in keys():
+            key, pk, path = m.group(1), "/" + m.group(1), m.group(2)
         client = self.client_address[0]
         loop = ipaddress.ip_address(client).is_loopback
         # запити через тунель з kaganets приходять з 127.0.0.1 і з позначкою X-Rock-Remote — для них ключ обов'язковий
@@ -296,22 +302,22 @@ class Handler(BaseHTTPRequestHandler):
             client = fwd
         if (remote or not is_local(client)) and key not in keys():
             return self._send(403, "Forbidden\n")
-        ks = f"&key={urllib.parse.quote(key)}" if key else ""
+        ks = f"&key={urllib.parse.quote(key)}" if key and not pk else ""
         host = self.headers.get("Host", f"192.168.8.1:{PORT}")
         scheme = self.headers.get("X-Forwarded-Proto", "http") if loop else "http"
         prefix = self.headers.get("X-Forwarded-Prefix", "") if loop else ""
         if not re.fullmatch(r"(/[\w-]+)?", prefix):
             prefix = ""
-        base = f"{scheme}://{host}{prefix}"
+        base = f"{scheme}://{host}{prefix}{pk}"
         try:
-            if p.path in ("/playlist.m3u8", "/playlist.m3u"):
+            if path in ("/playlist.m3u8", "/playlist.m3u"):
                 return self.playlist(base, ks)
-            m = re.fullmatch(r"/live/([\w-]+)\.m3u8?", p.path)
+            m = re.fullmatch(r"/live/([\w-]+)\.m3u8?", path)
             if m:
                 return self.live(m.group(1), base, ks)
-            if p.path == "/hls":
+            if path == "/hls":
                 return self.hls((q.get("u") or [""])[0], base, ks)
-            if p.path == "/":
+            if path == "/":
                 return self.status()
             return self._send(404, "not found\n")
         except (BrokenPipeError, ConnectionResetError):
