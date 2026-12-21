@@ -1,0 +1,32 @@
+name: Probe Smash Malta player (temporary)
+on:
+  push:
+    paths: ['.github/workflows/probe-smash.yml']
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - run: npm i -g playwright@1 >/dev/null 2>&1 && npx playwright install --with-deps chromium >/dev/null 2>&1
+      - name: capture
+        run: |
+          cat > p.js <<'JS'
+          const { chromium } = require(process.env.NODE_PATH ? 'playwright' : '/usr/local/lib/node_modules/playwright');
+          (async () => {
+            const b = await chromium.launch(); const pg = await b.newPage();
+            const seen = new Set();
+            pg.on('request', r => { const u = r.url(); if (/m3u8|mpd|\.ts\b|stream|live|player|embed|hls|smash/i.test(u) && !seen.has(u)) { seen.add(u); console.log('REQ', r.resourceType(), u); } });
+            pg.on('response', async r => { if (/m3u8/i.test(r.url())) console.log('RESP', r.status(), r.url()); });
+            for (const url of ['https://smashmalta.com/tv', 'https://smashmalta.com/']) {
+              try { await pg.goto(url, { waitUntil: 'networkidle', timeout: 45000 }); } catch (e) { console.log('ERR', e.message); }
+              await pg.waitForTimeout(8000);
+              const frames = pg.frames().map(f => f.url()); console.log('FRAMES', JSON.stringify(frames));
+              const html = await pg.content(); const m = html.match(/https?:[^"'\s<>]+(m3u8|mpd)[^"'\s<>]*/g); console.log('HTMLURLS', JSON.stringify([...new Set(m||[])]));
+              const vids = await pg.$$eval('video, source, iframe', els => els.map(e => e.tagName + ' ' + (e.src || e.currentSrc || e.getAttribute('data-src') || '')));
+              console.log('ELEMS', JSON.stringify(vids));
+              const txt = (await pg.innerText('body')).slice(0, 1500).replace(/\s+/g,' '); console.log('TEXT', txt);
+            }
+            await b.close();
+          })();
+          JS
+          NODE_PATH=$(npm root -g) node p.js
