@@ -7,6 +7,8 @@
   GET /playlist.m3u8[?key=…]   плейлист (канали з channels.txt репозиторію Rock)
   GET /live/<канал>.m3u8       найвища якість каналу (посилання переписані на /hls)
   GET /hls?u=…                 ретрансляція плейлистів і відрізків відео
+  GET /smooth/<канал>.m3u8     «рівний» канал: роутер зшиває потік у суцільний (ffmpeg на роутері,
+                               сервіс rock-smooth) — для LG, який зависає на стиках кліпів Vevo
   GET /                        стан каналів
 
 Доступ: з домашньої мережі (192.168.x.x, 10.x, 127.x) — без ключа; ззовні — лише з ?key=
@@ -43,6 +45,15 @@ HTTP.mount("https://", requests.adapters.HTTPAdapter(pool_connections=8, pool_ma
 _cache, _fail, _locks = {}, {}, {}
 _guard = threading.Lock()
 _channels = {"t": 0, "list": []}
+
+# «Рівні» канали: джерело береться через воркер Cloudflare (там канал відкривається з адреси США),
+# а ffmpeg на роутері (поза контейнером) робить із нього суцільний потік без стиків між кліпами.
+# Обмін з ffmpeg — через папку /smooth (на роутері /tmp/rocksmooth, у пам'яті, а не на флеші).
+SMOOTH_DIR = os.environ.get("SMOOTH_DIR", "/smooth")
+WORKER = "https://best.vital-shevchuk.workers.dev"
+SMOOTH = {
+    "vevo-rock": WORKER + "/best?u=https%3A%2F%2Fjmp2.uk%2Fstvp-USBD3000145P&f=.m3u8",
+}
 
 
 def log(*a):
@@ -317,6 +328,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.live(m.group(1), base, ks)
             if path == "/hls":
                 return self.hls((q.get("u") or [""])[0], base, ks)
+            if path.startswith("/smooth/"):
+                return self.smooth(path, q, base, ks, loop and not remote)
             if path == "/":
                 return self.status()
             return self._send(404, "not found\n")
@@ -394,6 +407,70 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             resp.close()
 
+    def smooth(self, path, q, base, ks, own):
+        # для ffmpeg на самому роутері: джерело з переписаними на нас відрізками
+        m = re.fullmatch(r"/smooth/src/([\w-]+)\.m3u8", path)
+        if m:
+            if not own or m.group(1) not in SMOOTH:
+                return self._send(403, "Forbidden\n")
+            try:
+                r = HTTP.get(SMOOTH[m.group(1)], timeout=20)
+                r.raise_for_status()
+            except Exception as e:  # noqa: BLE001
+                return self._send(502, f"upstream error: {e}\n")
+            out = [f"http://127.0.0.1:{PORT}/smooth/seg/{enc(urllib.parse.urljoin(r.url, l.strip()))}.ts"
+                   if l.strip() and not l.startswith("#") else l for l in r.text.splitlines()]
+            return self._send(200, "\n".join(out) + "\n", "application/vnd.apple.mpegurl")
+        m = re.fullmatch(r"/smooth/seg/([\w-]+)\.ts", path)
+        if m:
+            if not own:
+                return self._send(403, "Forbidden\n")
+            try:
+                url = dec(m.group(1))
+            except Exception:  # noqa: BLE001
+                return self._send(400, "bad url\n")
+            h = (urllib.parse.urlparse(url).hostname or "").lower()
+            if not (url.startswith(WORKER + "/") or h.endswith(".akamaized.net") or h.endswith(".cloudfront.net")):
+                return self._send(400, "not allowed\n")
+            try:
+                r = HTTP.get(url, timeout=30)
+            except Exception:  # noqa: BLE001
+                return self._send(502, "upstream error\n")
+            return self._send(r.status_code, r.content, r.headers.get("Content-Type", "video/mp2t"))
+        # для плеєра: готовий суцільний плейлист і відрізки з пам'яті роутера
+        m = re.fullmatch(r"/smooth/([\w-]+)(?:\.m3u8?|/(s\d+\.ts))", path)
+        if not m or m.group(1) not in SMOOTH:
+            return self._send(404, "not found\n")
+        d = os.path.join(SMOOTH_DIR, m.group(1))
+        try:
+            os.makedirs(d, exist_ok=True)
+            with open(os.path.join(d, "want"), "a"):
+                pass
+            os.utime(os.path.join(d, "want"))  # «канал дивляться» — сервіс rock-smooth тримає ffmpeg увімкненим
+        except OSError as e:
+            return self._send(500, f"немає папки {SMOOTH_DIR}: {e}\n")
+        if m.group(2):
+            try:
+                with open(os.path.join(d, m.group(2)), "rb") as f:
+                    return self._send(200, f.read(), "video/mp2t")
+            except FileNotFoundError:
+                return self._send(404, "segment gone\n")
+        pl = os.path.join(d, "out.m3u8")
+        for _ in range(60):  # перший запуск: чекаємо, поки ffmpeg зробить 3 відрізки (до ~30 с)
+            try:
+                text = open(pl, encoding="utf-8").read()
+                if text.count("#EXTINF") >= 3:
+                    break
+            except FileNotFoundError:
+                pass
+            time.sleep(0.5)
+        else:
+            return self._send(503, "Канал запускається, спробуйте ще раз за хвилину\n")
+        tail = ks.replace("&", "?", 1) if ks else ""
+        lines = [f"{base}/smooth/{m.group(1)}/{l.strip()}{tail}" if l.strip() and not l.startswith("#") else l
+                 for l in text.splitlines()]
+        return self._send(200, "\n".join(lines) + "\n", "application/vnd.apple.mpegurl")
+
     def status(self):
         now = time.time()
         rows = [f"Рок-сервер працює. yt-dlp {yt_dlp.version.__version__}", ""]
@@ -409,7 +486,7 @@ class Handler(BaseHTTPRequestHandler):
         line = args[0] if args else ""
         code = str(args[1]) if len(args) > 1 else ""
         # відрізки відео не логуємо (їх сотні), крім помилок
-        if "/hls?" not in line or not code.startswith("2"):
+        if ("/hls?" not in line and "/smooth/" not in line) or not code.startswith("2"):
             log(self.client_address[0], (fmt % args)[:160])
 
 

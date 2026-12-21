@@ -120,13 +120,40 @@ WG=$(ls /sys/class/net 2>/dev/null | grep -E '^wg' | head -1)
 echo "   режим: $ROUTE_MODE"
 
 say "4/7 Код сервера"
-for f in Dockerfile entrypoint.sh rock_server.py; do
+for f in Dockerfile entrypoint.sh rock_server.py smooth.sh; do
   curl -fsSL "$RAW/$f?$(date +%s)" -o "$DIR/build/$f" || die "не вдалося завантажити $f"
 done
 curl -fsSL "$RAW/check.sh?$(date +%s)" -o /usr/bin/rock-check && chmod +x /usr/bin/rock-check
 [ -s $DIR/data/keys ] || { echo "# ключі для друзів, по одному в рядку" > $DIR/data/keys; cut -c1-8 /proc/sys/kernel/random/uuid >> $DIR/data/keys; }
 chown -R $RUID:$RUID $DIR/data
 echo "   готово"
+
+# «Рівні» канали (/smooth/…): ffmpeg на роутері склеює кліпи Vevo в суцільний потік для LG
+if ! command -v ffmpeg >/dev/null 2>&1; then
+  opkg update >/dev/null 2>&1
+  opkg install ffmpeg 2>&1 | tail -2
+fi
+if command -v ffmpeg >/dev/null 2>&1; then
+  cp $DIR/build/smooth.sh $DIR/smooth.sh && chmod +x $DIR/smooth.sh
+  cat > /etc/init.d/rock-smooth <<SVC
+#!/bin/sh /etc/rc.common
+START=97
+USE_PROCD=1
+start_service() {
+procd_open_instance
+procd_set_param command $DIR/smooth.sh
+procd_set_param respawn
+procd_close_instance
+}
+SVC
+  chmod +x /etc/init.d/rock-smooth
+  /etc/init.d/rock-smooth enable
+  /etc/init.d/rock-smooth stop >/dev/null 2>&1; pkill -f "ffmpeg.*smooth" 2>/dev/null; /etc/init.d/rock-smooth start
+  echo "   ffmpeg є, сервіс rock-smooth запущено"
+else
+  echo "   УВАГА: ffmpeg не встановився — «рівний» Vevo Rock працювати не буде"
+fi
+mkdir -p /tmp/rocksmooth && chown $RUID:$RUID /tmp/rocksmooth
 
 say "5/7 Образ"
 SUM=$(cat $DIR/build/Dockerfile $DIR/build/entrypoint.sh | md5sum | cut -c1-12)
@@ -153,7 +180,7 @@ if [ "${POT:-1}" = "1" ]; then
     || echo "   (генератор PO-токенів не запустився — працюю без нього)"
 fi
 docker run -d --name rock --restart always --memory 768m --network host --user $RUID:$RUID \
-  -e PORT=$PORT -v $DIR/data:/data -v $DIR/build/rock_server.py:/app/rock_server.py:ro rock-server >/dev/null || die "сервер не запустився"
+  -e PORT=$PORT -v $DIR/data:/data -v /tmp/rocksmooth:/smooth -v $DIR/build/rock_server.py:/app/rock_server.py:ro rock-server >/dev/null || die "сервер не запустився"
 # щодня о 5:00 перезапуск — свіжий yt-dlp
 grep -q "docker restart rock" /etc/crontabs/root 2>/dev/null || echo "0 5 * * * docker restart rock >/dev/null 2>&1" >> /etc/crontabs/root
 /etc/init.d/cron restart >/dev/null 2>&1
@@ -168,6 +195,7 @@ fi
 echo
 echo "ГОТОВО. Плейлист удома:  http://192.168.8.1:$PORT/playlist.m3u8"
 echo "Стан каналів:           http://192.168.8.1:$PORT/"
+echo "Vevo Rock для LG:       http://192.168.8.1:$PORT/smooth/vevo-rock.m3u8"
 echo "Ключ для друзів:        $(grep -v '^#' $DIR/data/keys | head -1)"
 echo "Перевірка каналів:      rock-check"
 echo "Вільно на роутері:      $(df -m /overlay | awk 'NR==2 {print $4}') МБ"
