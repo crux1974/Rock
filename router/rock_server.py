@@ -421,6 +421,13 @@ class Handler(BaseHTTPRequestHandler):
             out = [f"http://127.0.0.1:{PORT}/smooth/seg/{enc(urllib.parse.urljoin(r.url, l.strip()))}.ts"
                    if l.strip() and not l.startswith("#") else l for l in r.text.splitlines()]
             return self._send(200, "\n".join(out) + "\n", "application/vnd.apple.mpegurl")
+        # для ffmpeg: суцільний потік MPEG-TS — відрізки підряд, без плейлиста (стара ffmpeg 4.3 на роутері
+        # погано читає HLS, а звичайний потік TS читає добре і сама вирівнює час на стиках кліпів)
+        m = re.fullmatch(r"/smooth/cat/([\w-]+)\.ts", path)
+        if m:
+            if not own or m.group(1) not in SMOOTH:
+                return self._send(403, "Forbidden\n")
+            return self.cat(SMOOTH[m.group(1)])
         m = re.fullmatch(r"/smooth/seg/([\w-]+)\.ts", path)
         if m:
             if not own:
@@ -470,6 +477,48 @@ class Handler(BaseHTTPRequestHandler):
         lines = [f"{base}/smooth/{m.group(1)}/{l.strip()}{tail}" if l.strip() and not l.startswith("#") else l
                  for l in text.splitlines()]
         return self._send(200, "\n".join(lines) + "\n", "application/vnd.apple.mpegurl")
+
+    def cat(self, src):
+        self.send_response(200)
+        self.send_header("Content-Type", "video/mp2t")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+        last, idle = None, 0
+        while idle < 60:  # хвилину без нових відрізків — кінець (ffmpeg перезапуститься сам)
+            try:
+                r = HTTP.get(src, timeout=20)
+                r.raise_for_status()
+                seq = int((re.search(r"#EXT-X-MEDIA-SEQUENCE:(\d+)", r.text) or [0, 0])[1])
+                segs = []
+                for l in r.text.splitlines():
+                    if l.strip() and not l.startswith("#"):
+                        segs.append((seq, urllib.parse.urljoin(r.url, l.strip())))
+                        seq += 1
+            except Exception as e:  # noqa: BLE001
+                log("smooth: плейлист", e)
+                time.sleep(3)
+                idle += 3
+                continue
+            if last is None:
+                last = segs[-4][0] if len(segs) >= 4 else (segs[0][0] - 1 if segs else 0)
+            new = [x for x in segs if x[0] > last]
+            if not new:
+                time.sleep(2)
+                idle += 2
+                continue
+            idle = 0
+            for n, u in new:
+                try:
+                    data = HTTP.get(u, timeout=30).content
+                except Exception as e:  # noqa: BLE001
+                    log("smooth: відрізок", n, e)
+                    data = b""
+                last = n
+                if data:
+                    self.wfile.write(data)  # ffmpeg відключився — BrokenPipe, виходимо
+                    self.wfile.flush()
 
     def status(self):
         now = time.time()
