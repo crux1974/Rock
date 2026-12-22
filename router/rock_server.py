@@ -625,7 +625,10 @@ class Handler(BaseHTTPRequestHandler):
             with sm.lock:
                 data = next((x[2] for x in sm.segs if x[0] == n), None)
             return self._send(200, data, "video/mp2t") if data else self._send(404, "segment gone\n")
-        # Буфер від ривків: віддаємо шматочки рівно, раз на ~6 с, тримаючи 2 про запас
+        # Запас для LG: його плеєр стрибає на найновіший шматочок у плейлисті і грає «впритул»,
+        # тож будь-яка затримка — зависання. Тому на старті показуємо плейлист на 3 шматочки старіший,
+        # а потім поступово (не частіше ніж раз на 3 с) додаємо решту — у телевізора набирається
+        # запас ~18 с, і нерівна подача шматочків уже не помітна.
         segs = []
         for _ in range(80):  # перший запуск: чекаємо 5 шматочків (~20 с)
             with sm.lock:
@@ -639,10 +642,10 @@ class Handler(BaseHTTPRequestHandler):
         now = time.time()
         st = SMOOTH_STATE.get(name)
         if not st or st["r"] < nums[0] - 1 or st["r"] > nums[-1]:
-            st = SMOOTH_STATE[name] = {"r": nums[max(0, len(nums) - 3)], "t": now}
+            st = SMOOTH_STATE[name] = {"r": nums[max(0, len(nums) - 4)], "t": now}
         st["r"] = max(st["r"], nums[0])
         while st["r"] < nums[-1]:
-            step = 4.0 if nums[-1] - st["r"] > 3 else 6.0
+            step = 3.0
             if now - st["t"] < step:
                 break
             st["r"] += 1
