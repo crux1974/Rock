@@ -486,42 +486,47 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Connection", "close")
         self.end_headers()
         self.close_connection = True
-        last, idle = None, 0
+        # Кожен запит до воркера — нова сесія Samsung, а номери відрізків у різних сесіях можуть
+        # не збігатися (зсув на 1–2 відрізки → повтор або пропуск шматка кліпу). Тому відрізки
+        # розпізнаємо за їхнім вмістом — шляхом після /seg/ у справжній адресі, однаковим у всіх сесіях.
+        def key(u):
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(u).query).get("u")
+            real = q[0] if q else u
+            p = urllib.parse.urlparse(real).path
+            return p.split("/seg/", 1)[1] if "/seg/" in p else p
+        last, idle, sent = None, 0, []
         while idle < 60:  # хвилину без нових відрізків — кінець (ffmpeg перезапуститься сам)
             try:
                 r = HTTP.get(src, timeout=20)
                 r.raise_for_status()
-                seq = int((re.search(r"#EXT-X-MEDIA-SEQUENCE:(\d+)", r.text) or [0, 0])[1])
-                segs = []
-                for l in r.text.splitlines():
-                    if l.strip() and not l.startswith("#"):
-                        segs.append((seq, urllib.parse.urljoin(r.url, l.strip())))
-                        seq += 1
+                segs = [urllib.parse.urljoin(r.url, l.strip()) for l in r.text.splitlines()
+                        if l.strip() and not l.startswith("#")]
             except Exception as e:  # noqa: BLE001
                 log("smooth: плейлист", e)
                 time.sleep(3)
                 idle += 3
                 continue
+            keys = [key(u) for u in segs]
             if last is None:
-                last = segs[-6][0] if len(segs) >= 6 else (segs[0][0] - 1 if segs else 0)
-            new = [x for x in segs if x[0] > last]
+                new = list(range(max(0, len(segs) - 3), len(segs)))
+            elif last in keys:
+                new = list(range(keys.index(last) + 1, len(segs)))
+            else:  # останнього надісланого вже немає у вікні — беремо ще не надіслані з кінця
+                new = [i for i in range(max(0, len(segs) - 3), len(segs)) if keys[i] not in sent]
+            new = [i for i in new if keys[i] not in sent]
             if not new:
                 time.sleep(2)
                 idle += 2
                 continue
             idle = 0
-
-            def get(nu):
+            for i in new:
                 try:
-                    return HTTP.get(nu[1], timeout=30).content
+                    data = HTTP.get(segs[i], timeout=30).content
                 except Exception as e:  # noqa: BLE001
-                    log("smooth: відрізок", nu[0], e)
-                    return b""
-            # кілька відрізків одразу (на старті — запас із 5) качаємо паралельно, віддаємо по порядку
-            with concurrent.futures.ThreadPoolExecutor(max_workers=5) as ex:
-                datas = list(ex.map(get, new))
-            for (n, u), data in zip(new, datas):
-                last = n
+                    log("smooth: відрізок", e)
+                    data = b""
+                last = keys[i]
+                sent = (sent + [last])[-50:]
                 if data:
                     self.wfile.write(data)  # ffmpeg відключився — BrokenPipe, виходимо
                     self.wfile.flush()
