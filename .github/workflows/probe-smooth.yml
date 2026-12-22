@@ -10,21 +10,13 @@ jobs:
       - uses: actions/checkout@v4
       - run: pip3 install -q requests yt-dlp
       - run: |
-          mkdir -p /tmp/smt && chmod 777 /tmp/smt
+          mkdir -p /tmp/rocksmooth && chmod 777 /tmp/rocksmooth
           cd router
-          SMOOTH_DIR=/tmp/smt DATA_DIR=/tmp/smt PORT=10000 python3 rock_server.py > /tmp/srv.log 2>&1 &
-          sleep 3
-          cat > /tmp/t.sh <<'SH'
-          mkdir -p /var/lock; opkg update >/dev/null; opkg install ffmpeg >/dev/null 2>&1; ffmpeg -version | head -1
-          C=http://127.0.0.1:10000/smooth/cat/vevo-rock.ts
-          t() { N=$1; shift; mkdir -p /o/$N; timeout 40 ffmpeg -nostdin -hide_banner -loglevel warning "$@" > /o/$N/log 2>&1; echo "== $N: $(du -sk /o/$N | cut -f1) KB, files $(ls /o/$N | wc -l)"; head -6 /o/$N/log | cut -c1-150; }
-          t() { N=$1; shift; mkdir -p /o/$N; T0=$(date +%s); ffmpeg -nostdin -hide_banner -loglevel warning "$@" > /o/$N/log 2>&1; echo "== $N: $(( $(date +%s) - T0 ))s, $(du -sk /o/$N | cut -f1) KB, files $(ls /o/$N | wc -l)"; head -4 /o/$N/log | cut -c1-150; }
-          t A -f mpegts -i $C -map 0 -c copy -t 40 -f mpegts -y /o/A/x.ts
-          t C -f mpegts -i $C -map 0 -c copy -t 50 -f hls -hls_time 6 -hls_list_size 8 -hls_flags split_by_time -hls_segment_filename /o/C/s%d.ts /o/C/out.m3u8
-          cat /o/C/out.m3u8
-          for f in /o/C/s*.ts; do echo "$f $(ls -la $f | awk '{print $5}')"; done
-          SH
-          mkdir -p /tmp/o; docker run --rm --network host -v /tmp/t.sh:/t.sh -v /tmp/o:/o openwrt/rootfs:x86-64-21.02.7 sh /t.sh
-          sudo apt-get install -y -qq ffmpeg >/dev/null 2>&1; for f in $(ls /tmp/o/C/s*.ts | sort -V); do ffprobe -v error -select_streams v -show_entries packet=pts_time -of csv=p=0 $f | awk -v f=$(basename $f) 'NR==1{a=$1} {b=$1} END{printf "PTS %s %.2f %.2f\n",f,a,b}'; done
-          ffprobe -v error -show_entries stream=codec_name,width,height -of compact /tmp/o/A/x.ts
-          tail -5 /tmp/srv.log
+          SMOOTH_DIR=/tmp/rocksmooth DATA_DIR=/tmp/rocksmooth PORT=10000 python3 rock_server.py > /tmp/srv.log 2>&1 &
+          docker build -q -t rock-smooth -f Dockerfile.smooth . && docker images rock-smooth
+          docker run -d --name rs --network host -v /tmp/rocksmooth:/tmp/rocksmooth -v $PWD/smooth.sh:/smooth.sh rock-smooth
+          sleep 2
+          for i in $(seq 1 30); do echo "$(date +%T) $(curl -s -m 30 http://127.0.0.1:10000/smooth/vevo-rock.m3u8 | grep -c EXTINF)"; sleep 5; done
+          sudo apt-get install -y -qq ffmpeg >/dev/null 2>&1
+          for f in $(ls /tmp/rocksmooth/vevo-rock/s*.ts | sort -V); do ffprobe -v error -select_streams v -show_entries packet=pts_time -of csv=p=0 $f | awk -v f=$(basename $f) 'NR==1{a=$1} {b=$1} END{printf "PTS %s %.2f %.2f\n",f,a,b}'; done
+          head -5 /tmp/rocksmooth/vevo-rock/log; docker logs rs | tail -5
