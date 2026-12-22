@@ -15,16 +15,12 @@ jobs:
           SMOOTH_DIR=/tmp/smt DATA_DIR=/tmp/smt PORT=10000 python3 rock_server.py > /tmp/srv.log 2>&1 &
           sleep 3
           cat > /tmp/t.sh <<'SH'
-          mkdir -p /var/lock; opkg update >/dev/null; opkg install ffmpeg >/dev/null 2>&1; ffmpeg -version | head -1
+          mkdir -p /var/lock; opkg update >/dev/null; opkg install ffmpeg curl >/dev/null 2>&1; ffmpeg -version | head -1
           C=http://127.0.0.1:10000/smooth/cat/vevo-rock.ts
           t() { N=$1; shift; mkdir -p /o/$N; timeout 40 ffmpeg -nostdin -hide_banner -loglevel warning "$@" > /o/$N/log 2>&1; echo "== $N: $(du -sk /o/$N | cut -f1) KB, files $(ls /o/$N | wc -l)"; head -6 /o/$N/log | cut -c1-150; }
-          t A -f mpegts -i $C -map 0 -c copy -f mpegts -y /o/A/x.ts
-          t B -probesize 500000 -analyzeduration 500000 -f mpegts -i $C -map 0 -c copy -f mpegts -y /o/B/x.ts
-          t C -f mpegts -i $C -map 0 -c copy -f hls -hls_time 6 -hls_list_size 8 -hls_segment_filename /o/C/s%d.ts /o/C/out.m3u8
-          t D -fflags +genpts+discardcorrupt -f mpegts -i $C -map 0:v -map 0:a -c copy -f hls -hls_time 6 -hls_list_size 8 -hls_segment_filename /o/D/s%d.ts /o/D/out.m3u8
-          t E -f mpegts -i $C -map 0 -c copy -f segment -segment_time 6 -segment_list /o/E/out.m3u8 -segment_list_type m3u8 -segment_list_size 8 -segment_wrap 20 /o/E/s%d.ts
-          cat /o/C/out.m3u8 | head; cat /o/E/out.m3u8 | head
-          ffprobe -hide_banner /o/A/x.ts 2>&1 | grep -E "Stream|Duration"
+          echo PARSERS; ffmpeg -hide_banner -parsers 2>/dev/null | grep -iE "h264|aac"; echo DEMUX; ffmpeg -hide_banner -demuxers 2>/dev/null | grep -iE " mpegts| hls"
+          timeout 25 ffmpeg -nostdin -hide_banner -loglevel debug -f mpegts -i $C -map 0 -c copy -f mpegts -y /tmp/x.ts > /tmp/d.log 2>&1; echo "== debug size $(ls -la /tmp/x.ts 2>&1)"; grep -v "^\[mpegts.*pid\|^\[NULL\|Probing\|^ *Metadata" /tmp/d.log | head -40 | cut -c1-150; echo ...; tail -25 /tmp/d.log | cut -c1-150
+          curl -s -m 10 -o /tmp/c.ts $C; echo "== curl in container: $(ls -la /tmp/c.ts)"
           SH
           docker run --rm --network host -v /tmp/t.sh:/t.sh openwrt/rootfs:x86-64-21.02.7 sh /t.sh
           tail -5 /tmp/srv.log
