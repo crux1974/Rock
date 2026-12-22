@@ -52,6 +52,7 @@ _channels = {"t": 0, "list": []}
 # Обмін з ffmpeg — через папку /smooth (на роутері /tmp/rocksmooth, у пам'яті, а не на флеші).
 SMOOTH_DIR = os.environ.get("SMOOTH_DIR", "/smooth")
 WORKER = "https://best.vital-shevchuk.workers.dev"
+SMOOTH_LOG = []  # останні запити плеєра до «рівних» каналів — для перевірки (/smooth/log)
 SMOOTH_STATE = {}  # канал → {"r": останній відданий плеєру шматочок, "t": коли}
 SMOOTH = {
     "vevo-rock": WORKER + "/best?u=https%3A%2F%2Fjmp2.uk%2Fstvp-USBD3000145P&f=.m3u8",
@@ -447,7 +448,13 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
         if self.command != "HEAD":
+            t0 = time.time()
             self.wfile.write(data)
+            if "/smooth/" in self.path and "/smooth/cat" not in self.path:
+                SMOOTH_LOG.append(f"{time.strftime('%H:%M:%S')} {self.client_address[0]} {code} "
+                                  f"{self.path.split('?')[0].rsplit('/', 1)[-1]} {len(data) // 1024}KB "
+                                  f"віддав за {time.time() - t0:.1f}с")
+                del SMOOTH_LOG[:-60]
 
     def do_HEAD(self):
         self.do_GET()
@@ -602,6 +609,10 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:  # noqa: BLE001
                 return self._send(502, "upstream error\n")
             return self._send(r.status_code, r.content, r.headers.get("Content-Type", "video/mp2t"))
+        if path == "/smooth/log":
+            st = {k: v["r"] for k, v in SMOOTH_STATE.items()}
+            have = {k: [x[0] for x in v.segs] for k, v in SMOOTHERS.items()}
+            return self._send(200, "\n".join(SMOOTH_LOG[-40:]) + f"\nвіддано до: {st}\nє в пам'яті: {have}\n")
         # для плеєра: рівний плейлист і шматочки з пам'яті рок-сервера
         m = re.fullmatch(r"/smooth/([\w-]+)(?:\.m3u8?|/s(\d+)\.ts)", path)
         if not m or m.group(1) not in SMOOTH:
