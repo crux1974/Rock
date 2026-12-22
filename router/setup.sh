@@ -22,7 +22,7 @@ if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
   # На GL.iNet Docker зберігає образи без стиснення (драйвер vfs) — кожен шар і контейнер
   # займає повну копію. Тому прибираємо все зайве ще до перевірки місця.
   echo "   драйвер зберігання Docker: $(docker info --format '{{.Driver}}' 2>/dev/null)"
-  docker rm -f bgutil rock >/dev/null 2>&1
+  docker rm -f bgutil rock rock-smooth >/dev/null 2>&1
   docker container prune -f >/dev/null 2>&1
   docker image prune -f >/dev/null 2>&1
   docker builder prune -af >/dev/null 2>&1
@@ -120,7 +120,7 @@ WG=$(ls /sys/class/net 2>/dev/null | grep -E '^wg' | head -1)
 echo "   режим: $ROUTE_MODE"
 
 say "4/7 Код сервера"
-for f in Dockerfile entrypoint.sh rock_server.py smooth.sh; do
+for f in Dockerfile entrypoint.sh rock_server.py smooth.sh Dockerfile.smooth; do
   curl -fsSL "$RAW/$f?$(date +%s)" -o "$DIR/build/$f" || die "не вдалося завантажити $f"
 done
 curl -fsSL "$RAW/check.sh?$(date +%s)" -o /usr/bin/rock-check && chmod +x /usr/bin/rock-check
@@ -128,31 +128,15 @@ curl -fsSL "$RAW/check.sh?$(date +%s)" -o /usr/bin/rock-check && chmod +x /usr/b
 chown -R $RUID:$RUID $DIR/data
 echo "   готово"
 
-# «Рівні» канали (/smooth/…): ffmpeg на роутері склеює кліпи Vevo в суцільний потік для LG
-if ! command -v ffmpeg >/dev/null 2>&1; then
-  opkg update >/dev/null 2>&1
-  opkg install ffmpeg 2>&1 | tail -2
+# «Рівні» канали (/smooth/…): ffmpeg склеює кліпи Vevo в суцільний потік для LG.
+# ffmpeg з каталогу OpenWrt урізана (немає частин для H.264) і на цьому потоці зависає,
+# тому повна ffmpeg живе в окремому маленькому контейнері rock-smooth (Alpine).
+if [ -f /etc/init.d/rock-smooth ]; then
+  /etc/init.d/rock-smooth stop >/dev/null 2>&1; /etc/init.d/rock-smooth disable >/dev/null 2>&1
+  rm -f /etc/init.d/rock-smooth; pkill -f "ffmpeg.*smooth" 2>/dev/null
+  opkg remove ffmpeg libffmpeg-full >/dev/null 2>&1
 fi
-if command -v ffmpeg >/dev/null 2>&1; then
-  cp $DIR/build/smooth.sh $DIR/smooth.sh && chmod +x $DIR/smooth.sh
-  cat > /etc/init.d/rock-smooth <<SVC
-#!/bin/sh /etc/rc.common
-START=97
-USE_PROCD=1
-start_service() {
-procd_open_instance
-procd_set_param command $DIR/smooth.sh
-procd_set_param respawn
-procd_close_instance
-}
-SVC
-  chmod +x /etc/init.d/rock-smooth
-  /etc/init.d/rock-smooth enable
-  /etc/init.d/rock-smooth stop >/dev/null 2>&1; pkill -f "ffmpeg.*smooth" 2>/dev/null; /etc/init.d/rock-smooth start
-  echo "   ffmpeg є, сервіс rock-smooth запущено"
-else
-  echo "   УВАГА: ffmpeg не встановився — «рівний» Vevo Rock працювати не буде"
-fi
+cp $DIR/build/smooth.sh $DIR/smooth.sh && chmod +x $DIR/smooth.sh
 mkdir -p /tmp/rocksmooth && chown $RUID:$RUID /tmp/rocksmooth
 
 say "5/7 Образ"
@@ -170,8 +154,21 @@ else
   echo "   образ rock-server зібрано"
 fi
 
+SSUM=$(md5sum < $DIR/build/Dockerfile.smooth | cut -c1-12)
+if docker image inspect rock-smooth >/dev/null 2>&1 && [ "$(cat $DIR/smooth.sum 2>/dev/null)" = "$SSUM" ]; then
+  echo "   образ rock-smooth уже є"
+else
+  docker image rm rock-smooth >/dev/null 2>&1
+  if docker build --network host -q -t rock-smooth -f $DIR/build/Dockerfile.smooth $DIR/build >/dev/null; then
+    echo "$SSUM" > $DIR/smooth.sum; echo "   образ rock-smooth (ffmpeg) зібрано"
+  else
+    echo "   УВАГА: не вдалося зібрати rock-smooth — «рівний» Vevo Rock не працюватиме"
+  fi
+  docker image prune -f >/dev/null 2>&1; docker builder prune -af >/dev/null 2>&1
+fi
+
 say "6/7 Запуск"
-docker rm -f bgutil rock >/dev/null 2>&1
+docker rm -f bgutil rock rock-smooth >/dev/null 2>&1
 # Генератор PO-токенів: без нього YouTube швидко починає питати «not a bot» навіть з домашньої адреси.
 # Вимкнути: POT=0 перед sh у команді встановлення.
 if [ "${POT:-1}" = "1" ]; then
@@ -181,6 +178,9 @@ if [ "${POT:-1}" = "1" ]; then
 fi
 docker run -d --name rock --restart always --memory 768m --network host --user $RUID:$RUID \
   -e PORT=$PORT -v $DIR/data:/data -v /tmp/rocksmooth:/smooth -v $DIR/build/rock_server.py:/app/rock_server.py:ro rock-server >/dev/null || die "сервер не запустився"
+docker image inspect rock-smooth >/dev/null 2>&1 && { docker run -d --name rock-smooth --restart always --network host \
+  -v /tmp/rocksmooth:/tmp/rocksmooth -v $DIR/smooth.sh:/smooth.sh:ro rock-smooth >/dev/null 2>&1 \
+  && echo "   rock-smooth запущено" || echo "   (rock-smooth не запустився)"; }
 # щодня о 5:00 перезапуск — свіжий yt-dlp
 grep -q "docker restart rock" /etc/crontabs/root 2>/dev/null || echo "0 5 * * * docker restart rock >/dev/null 2>&1" >> /etc/crontabs/root
 /etc/init.d/cron restart >/dev/null 2>&1
