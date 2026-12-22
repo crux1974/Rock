@@ -16,6 +16,7 @@
 """
 import base64
 import ipaddress
+import concurrent.futures
 import os
 import re
 import threading
@@ -463,10 +464,10 @@ class Handler(BaseHTTPRequestHandler):
             except FileNotFoundError:
                 return self._send(404, "segment gone\n")
         pl = os.path.join(d, "out.m3u8")
-        for _ in range(60):  # перший запуск: чекаємо, поки ffmpeg зробить 3 відрізки (до ~30 с)
+        for _ in range(60):  # перший запуск: чекаємо, поки ffmpeg зробить 2 відрізки (до ~30 с)
             try:
                 text = open(pl, encoding="utf-8").read()
-                if text.count("#EXTINF") >= 3:
+                if text.count("#EXTINF") >= 2:
                     break
             except FileNotFoundError:
                 pass
@@ -502,19 +503,24 @@ class Handler(BaseHTTPRequestHandler):
                 idle += 3
                 continue
             if last is None:
-                last = segs[-4][0] if len(segs) >= 4 else (segs[0][0] - 1 if segs else 0)
+                last = segs[-6][0] if len(segs) >= 6 else (segs[0][0] - 1 if segs else 0)
             new = [x for x in segs if x[0] > last]
             if not new:
                 time.sleep(2)
                 idle += 2
                 continue
             idle = 0
-            for n, u in new:
+
+            def get(nu):
                 try:
-                    data = HTTP.get(u, timeout=30).content
+                    return HTTP.get(nu[1], timeout=30).content
                 except Exception as e:  # noqa: BLE001
-                    log("smooth: відрізок", n, e)
-                    data = b""
+                    log("smooth: відрізок", nu[0], e)
+                    return b""
+            # кілька відрізків одразу (на старті — запас із 5) качаємо паралельно, віддаємо по порядку
+            with concurrent.futures.ThreadPoolExecutor(max_workers=5) as ex:
+                datas = list(ex.map(get, new))
+            for (n, u), data in zip(new, datas):
                 last = n
                 if data:
                     self.wfile.write(data)  # ffmpeg відключився — BrokenPipe, виходимо
