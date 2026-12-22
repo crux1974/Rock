@@ -134,7 +134,7 @@ if [ -f /etc/init.d/rock-smooth ]; then
   rm -f /etc/init.d/rock-smooth; pkill -f "ffmpeg.*smooth" 2>/dev/null
   opkg remove ffmpeg libffmpeg-full >/dev/null 2>&1
 fi
-mkdir -p /tmp/rocksmooth && chown $RUID:$RUID /tmp/rocksmooth
+rm -rf /tmp/rocksmooth
 
 say "5/7 Образ"
 SUM=$(cat $DIR/build/Dockerfile $DIR/build/entrypoint.sh | md5sum | cut -c1-12)
@@ -151,7 +151,7 @@ else
   echo "   образ rock-server зібрано"
 fi
 
-# «Рівні» канали тепер зшиває сам рок-сервер (без ffmpeg) — контейнер rock-smooth більше не потрібен
+# залишки «рівного» Vevo Rock (прибрано) — контейнер rock-smooth більше не потрібен
 docker rm -f rock-smooth >/dev/null 2>&1; docker image rm rock-smooth >/dev/null 2>&1; rm -f $DIR/smooth.sum
 
 say "6/7 Запуск"
@@ -164,7 +164,7 @@ if [ "${POT:-1}" = "1" ]; then
     || echo "   (генератор PO-токенів не запустився — працюю без нього)"
 fi
 docker run -d --name rock --restart always --memory 768m --network host --user $RUID:$RUID \
-  -e PORT=$PORT -v $DIR/data:/data -v /tmp/rocksmooth:/smooth -v $DIR/build/rock_server.py:/app/rock_server.py:ro rock-server >/dev/null || die "сервер не запустився"
+  -e PORT=$PORT -v $DIR/data:/data -v $DIR/build/rock_server.py:/app/rock_server.py:ro rock-server >/dev/null || die "сервер не запустився"
 # щодня о 5:00 перезапуск — свіжий yt-dlp
 grep -q "docker restart rock" /etc/crontabs/root 2>/dev/null || echo "0 5 * * * docker restart rock >/dev/null 2>&1" >> /etc/crontabs/root
 /etc/init.d/cron restart >/dev/null 2>&1
@@ -179,7 +179,6 @@ fi
 echo
 echo "ГОТОВО. Плейлист удома:  http://192.168.8.1:$PORT/playlist.m3u8"
 echo "Стан каналів:           http://192.168.8.1:$PORT/"
-echo "Vevo Rock для LG:       http://192.168.8.1:$PORT/smooth/vevo-rock.m3u8"
 echo "Ключ для друзів:        $(grep -v '^#' $DIR/data/keys | head -1)"
 echo "Перевірка каналів:      rock-check"
 echo "Вільно на роутері:      $(df -m /overlay | awk 'NR==2 {print $4}') МБ"

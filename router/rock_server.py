@@ -7,8 +7,6 @@
   GET /playlist.m3u8[?key=…]   плейлист (канали з channels.txt репозиторію Rock)
   GET /live/<канал>.m3u8       найвища якість каналу (посилання переписані на /hls)
   GET /hls?u=…                 ретрансляція плейлистів і відрізків відео
-  GET /smooth/<канал>.m3u8     «рівний» канал: роутер зшиває потік у суцільний (ffmpeg на роутері,
-                               сервіс rock-smooth) — для LG, який зависає на стиках кліпів Vevo
   GET /                        стан каналів
 
 Доступ: з домашньої мережі (192.168.x.x, 10.x, 127.x) — без ключа; ззовні — лише з ?key=
@@ -47,16 +45,6 @@ _cache, _fail, _locks = {}, {}, {}
 _guard = threading.Lock()
 _channels = {"t": 0, "list": []}
 
-# «Рівні» канали: джерело береться через воркер Cloudflare (там канал відкривається з адреси США),
-# а ffmpeg на роутері (поза контейнером) робить із нього суцільний потік без стиків між кліпами.
-# Обмін з ffmpeg — через папку /smooth (на роутері /tmp/rocksmooth, у пам'яті, а не на флеші).
-SMOOTH_DIR = os.environ.get("SMOOTH_DIR", "/smooth")
-WORKER = "https://best.vital-shevchuk.workers.dev"
-SMOOTH_LOG = []  # останні запити плеєра до «рівних» каналів — для перевірки (/smooth/log)
-SMOOTH_STATE = {}  # канал → {"r": останній відданий плеєру шматочок, "t": коли}
-SMOOTH = {
-    "vevo-rock": WORKER + "/best?u=https%3A%2F%2Fjmp2.uk%2Fstvp-USBD3000145P&f=.m3u8",
-}
 
 
 def log(*a):
@@ -280,179 +268,6 @@ def is_local(ip):
         return False
 
 
-# ---------- «Рівні» канали без ffmpeg: самі зшиваємо час у шматочках MPEG-TS ----------
-# На стиках кліпів Vevo час (PTS/DTS/PCR) починається спочатку. Ми зсуваємо час кожного шматочка
-# так, щоб він ішов рівно за попереднім — однаковим зсувом для відео й звуку (синхрон не пливе).
-TS_WRAP = 1 << 33
-
-
-def _pes_times(pkt):
-    """(pts, dts) з початку PES у пакеті TS, або None."""
-    if not pkt[1] & 0x40:
-        return None
-    afc = (pkt[3] >> 4) & 3
-    i = 4
-    if afc & 2:
-        i += 1 + pkt[4]
-    if not afc & 1 or i + 14 > 188 or pkt[i:i + 3] != b"\x00\x00\x01":
-        return None
-    flags = pkt[i + 7] >> 6
-    if not flags & 2:
-        return None
-    rd = lambda j: (((pkt[j] >> 1) & 7) << 30) | (pkt[j + 1] << 22) | ((pkt[j + 2] >> 1) << 15) | (pkt[j + 3] << 7) | (pkt[j + 4] >> 1)
-    pts = rd(i + 9)
-    dts = rd(i + 14) if flags == 3 else pts
-    return pts, dts
-
-
-def ts_first_dts(data):
-    best = None
-    for k in range(0, len(data) - 187, 188):
-        t = _pes_times(data[k:k + 188])
-        if t:
-            best = t[1] if best is None else min(best, t[1])
-            if k > 188 * 3000:
-                break
-    return best
-
-
-def ts_end(data, first):
-    """Кінець шматочка: найпізніший PTS (відносно first, з урахуванням переходу через 2^33) + кадр."""
-    end = 0
-    for k in range(0, len(data) - 187, 188):
-        if data[k + 1] & 0x40:
-            t = _pes_times(data[k:k + 188])
-            if t:
-                end = max(end, (t[0] - first) % TS_WRAP if (t[0] - first) % TS_WRAP < TS_WRAP // 2 else 0)
-    return (first + end + 3003) % TS_WRAP
-
-
-def ts_shift(data, off):
-    """Зсунути PTS/DTS/PCR усіх пакетів на off (у 90 кГц)."""
-    b = bytearray(data)
-    off %= TS_WRAP
-    def wr(j, v, mark):
-        v = (v + off) % TS_WRAP
-        b[j] = (mark << 4) | (((v >> 30) & 7) << 1) | 1
-        b[j + 1] = (v >> 22) & 0xFF
-        b[j + 2] = (((v >> 15) & 0x7F) << 1) | 1
-        b[j + 3] = (v >> 7) & 0xFF
-        b[j + 4] = ((v & 0x7F) << 1) | 1
-    for k in range(0, len(b) - 187, 188):
-        if b[k] != 0x47:
-            continue
-        afc = (b[k + 3] >> 4) & 3
-        i = k + 4
-        if afc & 2:
-            alen = b[k + 4]
-            if alen and b[k + 5] & 0x10 and alen >= 7:  # PCR
-                j = k + 6
-                base = (b[j] << 25) | (b[j + 1] << 17) | (b[j + 2] << 9) | (b[j + 3] << 1) | (b[j + 4] >> 7)
-                base = (base + off) % TS_WRAP
-                b[j] = (base >> 25) & 0xFF; b[j + 1] = (base >> 17) & 0xFF
-                b[j + 2] = (base >> 9) & 0xFF; b[j + 3] = (base >> 1) & 0xFF
-                b[j + 4] = ((base & 1) << 7) | (b[j + 4] & 0x7F)
-            i += 1 + alen
-        if not (b[k + 1] & 0x40) or not afc & 1 or i + 14 > k + 188 or b[i:i + 3] != b"\x00\x00\x01":
-            continue
-        flags = b[i + 7] >> 6
-        rd = lambda j: (((b[j] >> 1) & 7) << 30) | (b[j + 1] << 22) | ((b[j + 2] >> 1) << 15) | (b[j + 3] << 7) | (b[j + 4] >> 1)
-        if flags & 2:
-            wr(i + 9, rd(i + 9), 3 if flags == 3 else 2)
-        if flags == 3:
-            wr(i + 14, rd(i + 14), 1)
-    return bytes(b)
-
-
-class Smoother:
-    """Тримає канал, поки його дивляться: бере шматочки (через воркер, з адреси США), впізнає їх
-    за вмістом (номери в різних сесіях Samsung зсунуті), вирівнює час і складає в пам'ять."""
-
-    def __init__(self, name, src):
-        self.name, self.src = name, src
-        self.segs = []          # [(номер, тривалість, байти)]
-        self.want = time.time()
-        self.lock = threading.Lock()
-        self.num = int(time.time() // 6)
-        self.thread = None
-
-    def touch(self):
-        self.want = time.time()
-        # телевізор шле кілька запитів одночасно — без замка запускалося два потоки, і шматочки
-        # дублювалися (звук накладався, відео смикалось)
-        with SMOOTH_START:
-            if not self.thread or not self.thread.is_alive():
-                self.thread = threading.Thread(target=self.run, daemon=True)
-                self.thread.start()
-
-    @staticmethod
-    def key(u):
-        q = urllib.parse.parse_qs(urllib.parse.urlparse(u).query).get("u")
-        p = urllib.parse.urlparse(q[0] if q else u).path
-        p = p.split("/seg/", 1)[1] if "/seg/" in p else p
-        return re.sub(r"_\d+kbps", "", p)  # той самий шматок в іншій якості — той самий шматок
-
-    def run(self):
-        log(f"smooth {self.name}: старт")
-        last, sent, nxt, off = None, [], None, 0
-        with self.lock:
-            self.segs = []
-        while time.time() - self.want < 90:
-            try:
-                r = HTTP.get(self.src, timeout=20)
-                r.raise_for_status()
-                items, dur = [], 6.0
-                for l in r.text.splitlines():
-                    if l.startswith("#EXTINF:"):
-                        dur = float(l[8:].split(",")[0] or 6)
-                    elif l.strip() and not l.startswith("#"):
-                        u = urllib.parse.urljoin(r.url, l.strip())
-                        items.append((self.key(u), u, dur))
-            except Exception as e:  # noqa: BLE001
-                log("smooth: плейлист", e)
-                time.sleep(3)
-                continue
-            keys = [x[0] for x in items]
-            if last is None:
-                todo = items[-4:]
-            elif last in keys:
-                todo = items[keys.index(last) + 1:]
-            else:
-                todo = items[-3:]
-            todo = [x for x in todo if x[0] not in sent]
-            if not todo:
-                time.sleep(2)
-                continue
-            for k, u, dur in todo:
-                try:
-                    data = HTTP.get(u, timeout=30).content
-                except Exception as e:  # noqa: BLE001
-                    log("smooth: шматочок", e)
-                    continue
-                last = k
-                sent = (sent + [k])[-60:]
-                first = ts_first_dts(data)
-                if first is None:
-                    continue
-                if nxt is not None:
-                    d = ((first + off - nxt + TS_WRAP // 2) % TS_WRAP) - TS_WRAP // 2
-                    if abs(d) > 90000:  # стик кліпів (стрибок понад 1 с) — новий зсув
-                        off = nxt - first
-                # наступний шматочок має початися там, де реально закінчився цей (звук і відео),
-                # а не за тривалістю з плейлиста — інакше на стику кліпів звук накладається
-                nxt = (ts_end(data, first) + off) % TS_WRAP
-                data = ts_shift(data, off) if off % TS_WRAP else data
-                with self.lock:
-                    self.num += 1
-                    self.segs = (self.segs + [(self.num, dur, data)])[-14:]
-        log(f"smooth {self.name}: стоп (не дивляться)")
-        with self.lock:
-            self.segs = []
-
-
-SMOOTHERS = {}
-SMOOTH_START = threading.Lock()
-
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -466,13 +281,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
         if self.command != "HEAD":
-            t0 = time.time()
             self.wfile.write(data)
-            if "/smooth/" in self.path and "/smooth/cat" not in self.path:
-                SMOOTH_LOG.append(f"{time.strftime('%H:%M:%S')} {self.client_address[0]} {code} "
-                                  f"{self.path.split('?')[0].rsplit('/', 1)[-1]} {len(data) // 1024}KB "
-                                  f"віддав за {time.time() - t0:.1f}с")
-                del SMOOTH_LOG[:-60]
 
     def do_HEAD(self):
         self.do_GET()
@@ -511,8 +320,6 @@ class Handler(BaseHTTPRequestHandler):
                 return self.live(m.group(1), base, ks)
             if path == "/hls":
                 return self.hls((q.get("u") or [""])[0], base, ks)
-            if path.startswith("/smooth/"):
-                return self.smooth(path, q, base, ks, loop and not remote)
             if path == "/":
                 return self.status()
             return self._send(404, "not found\n")
@@ -590,145 +397,6 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             resp.close()
 
-    def smooth(self, path, q, base, ks, own):
-        # для ffmpeg на самому роутері: джерело з переписаними на нас відрізками
-        m = re.fullmatch(r"/smooth/src/([\w-]+)\.m3u8", path)
-        if m:
-            if not own or m.group(1) not in SMOOTH:
-                return self._send(403, "Forbidden\n")
-            try:
-                r = HTTP.get(SMOOTH[m.group(1)], timeout=20)
-                r.raise_for_status()
-            except Exception as e:  # noqa: BLE001
-                return self._send(502, f"upstream error: {e}\n")
-            out = [f"http://127.0.0.1:{PORT}/smooth/seg/{enc(urllib.parse.urljoin(r.url, l.strip()))}.ts"
-                   if l.strip() and not l.startswith("#") else l for l in r.text.splitlines()]
-            return self._send(200, "\n".join(out) + "\n", "application/vnd.apple.mpegurl")
-        # для ffmpeg: суцільний потік MPEG-TS — відрізки підряд, без плейлиста (стара ffmpeg 4.3 на роутері
-        # погано читає HLS, а звичайний потік TS читає добре і сама вирівнює час на стиках кліпів)
-        m = re.fullmatch(r"/smooth/cat/([\w-]+)\.ts", path)
-        if m:
-            if not own or m.group(1) not in SMOOTH:
-                return self._send(403, "Forbidden\n")
-            return self.cat(SMOOTH[m.group(1)])
-        m = re.fullmatch(r"/smooth/seg/([\w-]+)\.ts", path)
-        if m:
-            if not own:
-                return self._send(403, "Forbidden\n")
-            try:
-                url = dec(m.group(1))
-            except Exception:  # noqa: BLE001
-                return self._send(400, "bad url\n")
-            h = (urllib.parse.urlparse(url).hostname or "").lower()
-            if not (url.startswith(WORKER + "/") or h.endswith(".akamaized.net") or h.endswith(".cloudfront.net")):
-                return self._send(400, "not allowed\n")
-            try:
-                r = HTTP.get(url, timeout=30)
-            except Exception:  # noqa: BLE001
-                return self._send(502, "upstream error\n")
-            return self._send(r.status_code, r.content, r.headers.get("Content-Type", "video/mp2t"))
-        if path == "/smooth/log":
-            st = {k: v["r"] for k, v in SMOOTH_STATE.items()}
-            have = {k: [x[0] for x in v.segs] for k, v in SMOOTHERS.items()}
-            return self._send(200, "\n".join(SMOOTH_LOG[-40:]) + f"\nвіддано до: {st}\nє в пам'яті: {have}\n")
-        # для плеєра: рівний плейлист і шматочки з пам'яті рок-сервера
-        m = re.fullmatch(r"/smooth/([\w-]+)(?:\.m3u8?|/s(\d+)\.ts)", path)
-        if not m or m.group(1) not in SMOOTH:
-            return self._send(404, "not found\n")
-        name = m.group(1)
-        with SMOOTH_START:
-            sm = SMOOTHERS.get(name) or SMOOTHERS.setdefault(name, Smoother(name, SMOOTH[name]))
-        sm.touch()
-        if m.group(2):
-            n = int(m.group(2))
-            with sm.lock:
-                data = next((x[2] for x in sm.segs if x[0] == n), None)
-            return self._send(200, data, "video/mp2t") if data else self._send(404, "segment gone\n")
-        # Запас для LG: його плеєр стрибає на найновіший шматочок у плейлисті і грає «впритул»,
-        # тож будь-яка затримка — зависання. Тому на старті показуємо плейлист на 3 шматочки старіший,
-        # а потім поступово (не частіше ніж раз на 3 с) додаємо решту — у телевізора набирається
-        # запас ~18 с, і нерівна подача шматочків уже не помітна.
-        segs = []
-        for _ in range(80):  # перший запуск: чекаємо 5 шматочків (~20 с)
-            with sm.lock:
-                segs = [(x[0], x[1]) for x in sm.segs]
-            if len(segs) >= 5 or (name in SMOOTH_STATE and segs):
-                break
-            time.sleep(0.5)
-        else:
-            return self._send(503, "Канал запускається, спробуйте ще раз за хвилину\n")
-        with SMOOTH_START:  # кілька одночасних запитів не мають рахувати видачу двічі
-            nums = [x[0] for x in segs]
-            now = time.time()
-            st = SMOOTH_STATE.get(name)
-            if not st or st["r"] < nums[0] - 1 or st["r"] > nums[-1]:
-                st = SMOOTH_STATE[name] = {"r": nums[max(0, len(nums) - 4)], "t": now}
-            st["r"] = max(st["r"], nums[0])
-            while st["r"] < nums[-1]:
-                step = 3.0
-                if now - st["t"] < step:
-                    break
-                st["r"] += 1
-                st["t"] = max(st["t"] + step, now - step)
-        shown = [x for x in segs if x[0] <= st["r"]][-8:]
-        tail = ks.replace("&", "?", 1) if ks else ""
-        out = ["#EXTM3U", "#EXT-X-VERSION:3", "#EXT-X-TARGETDURATION:7", f"#EXT-X-MEDIA-SEQUENCE:{shown[0][0]}"]
-        for n, dur in shown:
-            out += [f"#EXTINF:{dur:.3f},", f"{base}/smooth/{name}/s{n}.ts{tail}"]
-        return self._send(200, "\n".join(out) + "\n", "application/vnd.apple.mpegurl")
-
-    def cat(self, src):
-        self.send_response(200)
-        self.send_header("Content-Type", "video/mp2t")
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Connection", "close")
-        self.end_headers()
-        self.close_connection = True
-        # Кожен запит до воркера — нова сесія Samsung, а номери відрізків у різних сесіях можуть
-        # не збігатися (зсув на 1–2 відрізки → повтор або пропуск шматка кліпу). Тому відрізки
-        # розпізнаємо за їхнім вмістом — шляхом після /seg/ у справжній адресі, однаковим у всіх сесіях.
-        def key(u):
-            q = urllib.parse.parse_qs(urllib.parse.urlparse(u).query).get("u")
-            real = q[0] if q else u
-            p = urllib.parse.urlparse(real).path
-            return p.split("/seg/", 1)[1] if "/seg/" in p else p
-        last, idle, sent = None, 0, []
-        while idle < 60:  # хвилину без нових відрізків — кінець (ffmpeg перезапуститься сам)
-            try:
-                r = HTTP.get(src, timeout=20)
-                r.raise_for_status()
-                segs = [urllib.parse.urljoin(r.url, l.strip()) for l in r.text.splitlines()
-                        if l.strip() and not l.startswith("#")]
-            except Exception as e:  # noqa: BLE001
-                log("smooth: плейлист", e)
-                time.sleep(3)
-                idle += 3
-                continue
-            keys = [key(u) for u in segs]
-            if last is None:
-                new = list(range(max(0, len(segs) - 3), len(segs)))
-            elif last in keys:
-                new = list(range(keys.index(last) + 1, len(segs)))
-            else:  # останнього надісланого вже немає у вікні — беремо ще не надіслані з кінця
-                new = [i for i in range(max(0, len(segs) - 3), len(segs)) if keys[i] not in sent]
-            new = [i for i in new if keys[i] not in sent]
-            if not new:
-                time.sleep(2)
-                idle += 2
-                continue
-            idle = 0
-            for i in new:
-                try:
-                    data = HTTP.get(segs[i], timeout=30).content
-                except Exception as e:  # noqa: BLE001
-                    log("smooth: відрізок", e)
-                    data = b""
-                last = keys[i]
-                sent = (sent + [last])[-50:]
-                if data:
-                    self.wfile.write(data)  # ffmpeg відключився — BrokenPipe, виходимо
-                    self.wfile.flush()
-
     def status(self):
         now = time.time()
         rows = [f"Рок-сервер працює. yt-dlp {yt_dlp.version.__version__}", ""]
@@ -744,7 +412,7 @@ class Handler(BaseHTTPRequestHandler):
         line = args[0] if args else ""
         code = str(args[1]) if len(args) > 1 else ""
         # відрізки відео не логуємо (їх сотні), крім помилок
-        if ("/hls?" not in line and "/smooth/" not in line) or not code.startswith("2"):
+        if "/hls?" not in line or not code.startswith("2"):
             log(self.client_address[0], (fmt % args)[:160])
 
 
