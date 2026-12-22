@@ -5,16 +5,16 @@ on:
 jobs:
   t:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
-    container: debian:bullseye
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
-      - run: apt-get update -qq && apt-get install -y -qq ffmpeg python3-pip curl procps >/dev/null && pip3 install -q requests yt-dlp && ffmpeg -version | head -1
+      - run: pip3 install -q requests yt-dlp
       - run: |
-          mkdir -p /tmp/smt
+          mkdir -p /tmp/smt && chmod 777 /tmp/smt
           cd router
-          SMOOTH_DIR=/tmp/smt DATA_DIR=/tmp/smt PORT=10077 python3 rock_server.py > /tmp/srv.log 2>&1 &
+          SMOOTH_DIR=/tmp/smt DATA_DIR=/tmp/smt PORT=10000 python3 rock_server.py > /tmp/srv.log 2>&1 &
           sleep 3
-          SMOOTH_DIR=/tmp/smt SMOOTH_SRC=http://127.0.0.1:10077/smooth/cat sh smooth.sh > /tmp/sm.log 2>&1 &
-          for i in $(seq 1 20); do date +%T; curl -s -m 30 http://127.0.0.1:10077/smooth/vevo-rock.m3u8 | grep -c EXTINF; ls -la /tmp/smt/vevo-rock | grep -c 's.*\.ts'; sleep 5; done
-          cat /tmp/smt/vevo-rock/log | head -30; tail -20 /tmp/srv.log
+          docker run -d --name ow --network host -v /tmp/smt:/tmp/rocksmooth -v $PWD:/r openwrt/rootfs:x86-64-21.02.7 sh -c "mkdir -p /var/lock; opkg update >/dev/null; opkg install ffmpeg >/dev/null 2>&1; ffmpeg -version | head -1; sh /r/smooth.sh"
+          sleep 40; docker logs ow
+          for i in $(seq 1 24); do echo "$(date +%T) $(curl -s -m 30 http://127.0.0.1:10000/smooth/vevo-rock.m3u8 | grep -c EXTINF) $(ls /tmp/smt/vevo-rock | grep -c 's.*ts')"; sleep 5; done
+          ls -la /tmp/smt/vevo-rock; cat /tmp/smt/vevo-rock/log | head -40; tail -20 /tmp/srv.log
