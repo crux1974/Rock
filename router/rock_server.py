@@ -378,15 +378,19 @@ class Smoother:
 
     def touch(self):
         self.want = time.time()
-        if not self.thread or not self.thread.is_alive():
-            self.thread = threading.Thread(target=self.run, daemon=True)
-            self.thread.start()
+        # телевізор шле кілька запитів одночасно — без замка запускалося два потоки, і шматочки
+        # дублювалися (звук накладався, відео смикалось)
+        with SMOOTH_START:
+            if not self.thread or not self.thread.is_alive():
+                self.thread = threading.Thread(target=self.run, daemon=True)
+                self.thread.start()
 
     @staticmethod
     def key(u):
         q = urllib.parse.parse_qs(urllib.parse.urlparse(u).query).get("u")
         p = urllib.parse.urlparse(q[0] if q else u).path
-        return p.split("/seg/", 1)[1] if "/seg/" in p else p
+        p = p.split("/seg/", 1)[1] if "/seg/" in p else p
+        return re.sub(r"_\d+kbps", "", p)  # той самий шматок в іншій якості — той самий шматок
 
     def run(self):
         log(f"smooth {self.name}: старт")
@@ -447,6 +451,7 @@ class Smoother:
 
 
 SMOOTHERS = {}
+SMOOTH_START = threading.Lock()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -631,7 +636,8 @@ class Handler(BaseHTTPRequestHandler):
         if not m or m.group(1) not in SMOOTH:
             return self._send(404, "not found\n")
         name = m.group(1)
-        sm = SMOOTHERS.get(name) or SMOOTHERS.setdefault(name, Smoother(name, SMOOTH[name]))
+        with SMOOTH_START:
+            sm = SMOOTHERS.get(name) or SMOOTHERS.setdefault(name, Smoother(name, SMOOTH[name]))
         sm.touch()
         if m.group(2):
             n = int(m.group(2))
@@ -651,18 +657,19 @@ class Handler(BaseHTTPRequestHandler):
             time.sleep(0.5)
         else:
             return self._send(503, "Канал запускається, спробуйте ще раз за хвилину\n")
-        nums = [x[0] for x in segs]
-        now = time.time()
-        st = SMOOTH_STATE.get(name)
-        if not st or st["r"] < nums[0] - 1 or st["r"] > nums[-1]:
-            st = SMOOTH_STATE[name] = {"r": nums[max(0, len(nums) - 4)], "t": now}
-        st["r"] = max(st["r"], nums[0])
-        while st["r"] < nums[-1]:
-            step = 3.0
-            if now - st["t"] < step:
-                break
-            st["r"] += 1
-            st["t"] = max(st["t"] + step, now - step)
+        with SMOOTH_START:  # кілька одночасних запитів не мають рахувати видачу двічі
+            nums = [x[0] for x in segs]
+            now = time.time()
+            st = SMOOTH_STATE.get(name)
+            if not st or st["r"] < nums[0] - 1 or st["r"] > nums[-1]:
+                st = SMOOTH_STATE[name] = {"r": nums[max(0, len(nums) - 4)], "t": now}
+            st["r"] = max(st["r"], nums[0])
+            while st["r"] < nums[-1]:
+                step = 3.0
+                if now - st["t"] < step:
+                    break
+                st["r"] += 1
+                st["t"] = max(st["t"] + step, now - step)
         shown = [x for x in segs if x[0] <= st["r"]][-8:]
         tail = ks.replace("&", "?", 1) if ks else ""
         out = ["#EXTM3U", "#EXT-X-VERSION:3", "#EXT-X-TARGETDURATION:7", f"#EXT-X-MEDIA-SEQUENCE:{shown[0][0]}"]
