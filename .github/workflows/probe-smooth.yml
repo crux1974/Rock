@@ -1,0 +1,20 @@
+name: Probe smooth with ffmpeg 4.3 (temporary)
+on:
+  push:
+    paths: ['.github/workflows/probe-smooth.yml']
+jobs:
+  t:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    container: debian:bullseye
+    steps:
+      - uses: actions/checkout@v4
+      - run: apt-get update -qq && apt-get install -y -qq ffmpeg python3-pip curl procps >/dev/null && pip3 install -q requests yt-dlp && ffmpeg -version | head -1
+      - run: |
+          mkdir -p /tmp/smt
+          cd router
+          SMOOTH_DIR=/tmp/smt DATA_DIR=/tmp/smt PORT=10077 python3 rock_server.py > /tmp/srv.log 2>&1 &
+          sleep 3
+          SMOOTH_DIR=/tmp/smt SMOOTH_SRC=http://127.0.0.1:10077/smooth/cat sh smooth.sh > /tmp/sm.log 2>&1 &
+          for i in $(seq 1 20); do date +%T; curl -s -m 30 http://127.0.0.1:10077/smooth/vevo-rock.m3u8 | grep -c EXTINF; ls -la /tmp/smt/vevo-rock | grep -c 's.*\.ts'; sleep 5; done
+          cat /tmp/smt/vevo-rock/log | head -30; tail -20 /tmp/srv.log
