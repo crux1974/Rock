@@ -15,12 +15,16 @@ jobs:
           SMOOTH_DIR=/tmp/smt DATA_DIR=/tmp/smt PORT=10000 python3 rock_server.py > /tmp/srv.log 2>&1 &
           sleep 3
           cat > /tmp/t.sh <<'SH'
-          mkdir -p /var/lock; opkg update >/dev/null; opkg install ffmpeg curl >/dev/null 2>&1; ffmpeg -version | head -1
+          mkdir -p /var/lock; opkg update >/dev/null; opkg install ffmpeg >/dev/null 2>&1; ffmpeg -version | head -1
           C=http://127.0.0.1:10000/smooth/cat/vevo-rock.ts
           t() { N=$1; shift; mkdir -p /o/$N; timeout 40 ffmpeg -nostdin -hide_banner -loglevel warning "$@" > /o/$N/log 2>&1; echo "== $N: $(du -sk /o/$N | cut -f1) KB, files $(ls /o/$N | wc -l)"; head -6 /o/$N/log | cut -c1-150; }
-          echo PARSERS; ffmpeg -hide_banner -parsers 2>/dev/null | grep -iE "h264|aac"; echo DEMUX; ffmpeg -hide_banner -demuxers 2>/dev/null | grep -iE " mpegts| hls"
-          timeout 25 ffmpeg -nostdin -hide_banner -loglevel debug -f mpegts -i $C -map 0 -c copy -f mpegts -y /tmp/x.ts > /tmp/d.log 2>&1; echo "== debug size $(ls -la /tmp/x.ts 2>&1)"; grep -v "^\[mpegts.*pid\|^\[NULL\|Probing\|^ *Metadata" /tmp/d.log | head -40 | cut -c1-150; echo ...; tail -25 /tmp/d.log | cut -c1-150
-          curl -s -m 10 -o /tmp/c.ts $C; echo "== curl in container: $(ls -la /tmp/c.ts)"
+          t() { N=$1; shift; mkdir -p /o/$N; T0=$(date +%s); ffmpeg -nostdin -hide_banner -loglevel warning "$@" > /o/$N/log 2>&1; echo "== $N: $(( $(date +%s) - T0 ))s, $(du -sk /o/$N | cut -f1) KB, files $(ls /o/$N | wc -l)"; head -4 /o/$N/log | cut -c1-150; }
+          t A -f mpegts -i $C -map 0 -c copy -t 40 -f mpegts -y /o/A/x.ts
+          t C -f mpegts -i $C -map 0 -c copy -t 50 -f hls -hls_time 6 -hls_list_size 8 -hls_flags split_by_time -hls_segment_filename /o/C/s%d.ts /o/C/out.m3u8
+          cat /o/C/out.m3u8
+          for f in /o/C/s*.ts; do echo "$f $(ls -la $f | awk '{print $5}')"; done
           SH
-          docker run --rm --network host -v /tmp/t.sh:/t.sh openwrt/rootfs:x86-64-21.02.7 sh /t.sh
+          mkdir -p /tmp/o; docker run --rm --network host -v /tmp/t.sh:/t.sh -v /tmp/o:/o openwrt/rootfs:x86-64-21.02.7 sh /t.sh
+          sudo apt-get install -y -qq ffmpeg >/dev/null 2>&1; for f in $(ls /tmp/o/C/s*.ts | sort -V); do ffprobe -v error -select_streams v -show_entries packet=pts_time -of csv=p=0 $f | awk -v f=$(basename $f) 'NR==1{a=$1} {b=$1} END{printf "PTS %s %.2f %.2f\n",f,a,b}'; done
+          ffprobe -v error -show_entries stream=codec_name,width,height -of compact /tmp/o/A/x.ts
           tail -5 /tmp/srv.log
