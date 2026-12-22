@@ -316,6 +316,17 @@ def ts_first_dts(data):
     return best
 
 
+def ts_end(data, first):
+    """Кінець шматочка: найпізніший PTS (відносно first, з урахуванням переходу через 2^33) + кадр."""
+    end = 0
+    for k in range(0, len(data) - 187, 188):
+        if data[k + 1] & 0x40:
+            t = _pes_times(data[k:k + 188])
+            if t:
+                end = max(end, (t[0] - first) % TS_WRAP if (t[0] - first) % TS_WRAP < TS_WRAP // 2 else 0)
+    return (first + end + 3003) % TS_WRAP
+
+
 def ts_shift(data, off):
     """Зсунути PTS/DTS/PCR усіх пакетів на off (у 90 кГц)."""
     b = bytearray(data)
@@ -423,7 +434,9 @@ class Smoother:
                     d = ((first + off - nxt + TS_WRAP // 2) % TS_WRAP) - TS_WRAP // 2
                     if abs(d) > 90000:  # стик кліпів (стрибок понад 1 с) — новий зсув
                         off = nxt - first
-                nxt = (first + off + int(dur * 90000)) % TS_WRAP
+                # наступний шматочок має початися там, де реально закінчився цей (звук і відео),
+                # а не за тривалістю з плейлиста — інакше на стику кліпів звук накладається
+                nxt = (ts_end(data, first) + off) % TS_WRAP
                 data = ts_shift(data, off) if off % TS_WRAP else data
                 with self.lock:
                     self.num += 1
