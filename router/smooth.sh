@@ -18,7 +18,7 @@ while true; do
       if ! { [ -f "$P" ] && kill -0 "$(cat "$P")" 2>/dev/null; }; then
         rm -f "$C"/s*.ts "$C"/out.m3u8 "$C"/*.tmp
         nice -n 10 ffmpeg -nostdin -hide_banner -loglevel warning -f mpegts -i "$SRC/$N.ts" \
-          -map 0 -c copy -f hls -hls_time 6 -hls_list_size 8 -start_number $(( $(date +%s) / 6 )) \
+          -map 0 -c copy -f hls -hls_time 6 -hls_list_size 14 -start_number $(( $(date +%s) / 6 )) \
           -hls_flags delete_segments+omit_endlist+temp_file -hls_segment_filename "$C/s%d.ts" \
           "$C/out.m3u8" > "$C/log" 2>&1 &
         echo $! > "$P"

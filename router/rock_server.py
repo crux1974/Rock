@@ -52,6 +52,7 @@ _channels = {"t": 0, "list": []}
 # Обмін з ffmpeg — через папку /smooth (на роутері /tmp/rocksmooth, у пам'яті, а не на флеші).
 SMOOTH_DIR = os.environ.get("SMOOTH_DIR", "/smooth")
 WORKER = "https://best.vital-shevchuk.workers.dev"
+SMOOTH_STATE = {}  # канал → {"r": останній відданий плеєру шматочок, "t": коли}
 SMOOTH = {
     "vevo-rock": WORKER + "/best?u=https%3A%2F%2Fjmp2.uk%2Fstvp-USBD3000145P&f=.m3u8",
 }
@@ -463,21 +464,42 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(200, f.read(), "video/mp2t")
             except FileNotFoundError:
                 return self._send(404, "segment gone\n")
+        # Буфер від ривків: шматочки з'являються нерівно (то через 3 с, то через 10 с), а LG тримає
+        # малий запас і на довгій паузі підвисає. Тому плеєру віддаємо шматочки рівно, раз на ~6 с,
+        # тримаючи 2 готові про запас (канал іде на ~12 с пізніше, зате без зависань).
         pl = os.path.join(d, "out.m3u8")
-        for _ in range(60):  # перший запуск: чекаємо, поки ffmpeg зробить 2 відрізки (до ~30 с)
+        segs = []
+        for _ in range(80):  # перший запуск: чекаємо 5 шматочків (~20 с)
             try:
                 text = open(pl, encoding="utf-8").read()
-                if text.count("#EXTINF") >= 2:
+                segs = re.findall(r"#EXTINF:([\d.]+),\s*\n(s(\d+)\.ts)", text)
+                if len(segs) >= 5 or (m.group(1) in SMOOTH_STATE and segs):
                     break
             except FileNotFoundError:
                 pass
             time.sleep(0.5)
         else:
             return self._send(503, "Канал запускається, спробуйте ще раз за хвилину\n")
+        nums = [int(x[2]) for x in segs]
+        now = time.time()
+        st = SMOOTH_STATE.get(m.group(1))
+        if not st or st["r"] < nums[0] - 1 or st["r"] > nums[-1]:  # новий запуск ffmpeg
+            st = SMOOTH_STATE[m.group(1)] = {"r": nums[-3], "t": now}
+        st["r"] = max(st["r"], nums[0])
+        while st["r"] < nums[-1]:
+            backlog = nums[-1] - st["r"]
+            step = 4.0 if backlog > 3 else 6.0  # запас завеликий — трохи доганяємо
+            if now - st["t"] < step:
+                break
+            st["r"] += 1
+            st["t"] = max(st["t"] + step, now - step)
+        shown = [x for x in segs if int(x[2]) <= st["r"]][-8:]
         tail = ks.replace("&", "?", 1) if ks else ""
-        lines = [f"{base}/smooth/{m.group(1)}/{l.strip()}{tail}" if l.strip() and not l.startswith("#") else l
-                 for l in text.splitlines()]
-        return self._send(200, "\n".join(lines) + "\n", "application/vnd.apple.mpegurl")
+        out = ["#EXTM3U", "#EXT-X-VERSION:3", "#EXT-X-TARGETDURATION:7",
+               f"#EXT-X-MEDIA-SEQUENCE:{shown[0][2]}"]
+        for dur, name, _n in shown:
+            out += [f"#EXTINF:{dur},", f"{base}/smooth/{m.group(1)}/{name}{tail}"]
+        return self._send(200, "\n".join(out) + "\n", "application/vnd.apple.mpegurl")
 
     def cat(self, src):
         self.send_response(200)
