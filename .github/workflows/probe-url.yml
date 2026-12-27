@@ -1,0 +1,13 @@
+name: Probe URL (temporary)
+on:
+  push:
+    paths: ['.github/workflows/probe-url.yml']
+jobs:
+  t:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - run: |
+          for U in https://tv.a21network.ru/stream/40650/index.m3u8 https://tv.a21network.ru/stream/37909/index.m3u8 https://tv.a21network.ru/; do
+            echo "== $U"; curl -s -m 20 -D - -o /tmp/b "$U" | grep -iE "^HTTP|location|server" ; head -c 400 /tmp/b; echo; done
+          getent hosts tv.a21network.ru
